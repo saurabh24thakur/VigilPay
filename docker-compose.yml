@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: vigilpay
+      POSTGRES_PASSWORD: vigilpay
+      POSTGRES_DB: vigilpay
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  api:
+    build: ./backend
+    depends_on: [postgres, redis]
+    environment:
+      DATABASE_URL: postgres://vigilpay:vigilpay@postgres:5432/vigilpay
+      REDIS_URL: redis://redis:6379
+      PORT: 8080
+    ports: ["8080:8080"]
+
+  worker:
+    build: ./backend
+    command: ["node", "dist/queue/consumer.js"]
+    depends_on: [postgres, redis]
+    environment:
+      DATABASE_URL: postgres://vigilpay:vigilpay@postgres:5432/vigilpay
+      REDIS_URL: redis://redis:6379
+
+volumes:
+  pgdata:

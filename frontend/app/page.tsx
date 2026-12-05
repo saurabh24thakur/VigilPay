@@ -1,69 +1,71 @@
-import Image from "next/image";
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import { Activity, ArrowRight, BellRing, ChevronDown, CircleHelp, Code2, Gauge, GitBranch, Layers3, Menu, Radio, Shield, ShieldCheck, SlidersHorizontal, X, Zap } from "lucide-react";
+import { Badge, Button, Card, CardContent } from "@/components/ui/primitives";
+
+const features = [
+  { icon: Zap, title: "Real-time scoring", description: "Evaluate every payment as it happens, with risk scores ready in milliseconds." },
+  { icon: SlidersHorizontal, title: "Explainable rules", description: "See exactly which signals contributed to a score, with clear weights and reasons." },
+  { icon: BellRing, title: "Instant anomaly alerts", description: "Surface unusual activity as it appears, so your team can respond while it matters." },
+  { icon: Layers3, title: "Built to scale", description: "Run a resilient scoring service on Kubernetes and scale with transaction volume." },
+  { icon: Gauge, title: "Sub-100ms latency", description: "Keep risk checks fast and out of the way of a smooth payment experience." },
+  { icon: Activity, title: "Full observability", description: "Track throughput, latency, and service health with Prometheus and Grafana." },
+];
+
+const faqs = [
+  { q: "What is VigilPay?", a: "VigilPay is a real-time payment fraud risk scoring system. It evaluates transaction signals, explains its decisions, and streams high-risk activity to an operator dashboard." },
+  { q: "Is the data real?", a: "The live demo uses generated sample transactions. It never connects to real cardholder or payment data." },
+  { q: "What's the tech stack?", a: "The interface is built with Next.js, React, TypeScript, Tailwind CSS, and Recharts. The scoring service is designed to run on Kubernetes with Prometheus and Grafana for observability." },
+  { q: "Is it open source?", a: "VigilPay is a project repository. Check the GitHub link below for the current source and license details." },
+  { q: "How is it different from ML fraud detection?", a: "VigilPay emphasizes transparent, weighted rules that operators can inspect and tune. Rules can also complement machine learning models in a broader risk system." },
+];
+
+function Logo({ inverse = false }: { inverse?: boolean }) {
+  return <Link href="/" className={`inline-flex items-center gap-2.5 font-semibold tracking-tight ${inverse ? "text-white" : "text-slate-950"}`} aria-label="VigilPay home"><span className={`relative grid h-9 w-9 place-items-center rounded-xl ${inverse ? "bg-white/10 text-indigo-300" : "bg-indigo-50 text-indigo-600"}`}><Shield size={20} strokeWidth={2.2} /><Activity size={11} strokeWidth={2.5} className="absolute" /></span><span className="text-[17px]">VigilPay</span></Link>;
+}
+
+function DashboardPreview() {
+  const rows = [
+    { name: "Northstar Electronics", city: "New York, US", amount: "$428.50", score: 78, tone: "rose" },
+    { name: "Aster & Oak", city: "London, GB", amount: "$86.20", score: 52, tone: "amber" },
+    { name: "Juniper Market", city: "Toronto, CA", amount: "$34.90", score: 18, tone: "emerald" },
+  ];
+  return <Card className="relative mx-auto w-full max-w-[720px] overflow-hidden rounded-2xl !border-slate-200 !bg-white text-slate-900 shadow-[0_24px_70px_-30px_rgba(15,23,42,.28)]">
+    <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4 sm:px-6"><div className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-lg bg-indigo-50 text-indigo-600"><ShieldCheck size={18} /></div><div><div className="text-sm font-semibold">Risk activity</div><div className="mt-0.5 text-[11px] text-slate-500">Live transaction stream</div></div></div><div className="flex items-center gap-1.5 rounded-full border border-emerald-100 bg-emerald-50 px-2.5 py-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /><span className="text-[10px] font-medium text-emerald-700">Live</span></div></div>
+    <div className="grid grid-cols-3 divide-x divide-slate-100 border-b border-slate-100"><div className="px-5 py-4 sm:px-6"><div className="text-[10px] font-medium uppercase tracking-[.1em] text-slate-400">Events / sec</div><div className="mt-1.5 font-mono text-xl font-semibold tracking-tight">1,000</div></div><div className="px-5 py-4 sm:px-6"><div className="text-[10px] font-medium uppercase tracking-[.1em] text-slate-400">P99 latency</div><div className="mt-1.5 font-mono text-xl font-semibold tracking-tight">84<span className="ml-1 text-xs font-medium text-slate-400">ms</span></div></div><div className="px-5 py-4 sm:px-6"><div className="text-[10px] font-medium uppercase tracking-[.1em] text-slate-400">Flagged</div><div className="mt-1.5 font-mono text-xl font-semibold tracking-tight">6.8<span className="ml-0.5 text-xs font-medium text-slate-400">%</span></div></div></div>
+    <CardContent className="p-0"><div className="flex items-center justify-between px-5 pb-2 pt-4 sm:px-6"><span className="text-xs font-semibold text-slate-700">Recent alerts</span><span className="text-[10px] text-slate-400">Last few transactions</span></div>{rows.map((row) => <div key={row.name} className="flex items-center gap-3 border-t border-slate-100 px-5 py-3 sm:gap-4 sm:px-6"><Badge className={`min-w-10 justify-center rounded-md border-0 font-mono text-xs font-semibold ${row.tone === "rose" ? "bg-rose-50 text-rose-700" : row.tone === "amber" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>{row.score}</Badge><div className="min-w-0 flex-1"><div className="truncate text-xs font-medium text-slate-800">{row.name}</div><div className="mt-0.5 text-[10px] text-slate-400">{row.city}</div></div><div className="hidden text-right sm:block"><div className="text-xs font-medium text-slate-700">{row.amount}</div><div className="mt-0.5 text-[10px] text-slate-400">just now</div></div></div>)}
+      <div className="flex items-center justify-between border-t border-slate-100 px-5 py-4 sm:px-6"><span className="flex items-center gap-1.5 text-[10px] text-slate-400"><Radio size={12} className="text-indigo-500" /> Risk score trend</span><svg viewBox="0 0 140 32" className="h-8 w-28" aria-label="Risk score trend sparkline"><polyline points="1,24 16,20 28,22 42,12 56,16 72,8 85,13 101,6 115,11 139,3" fill="none" stroke="#4f46e5" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg></div>
+    </CardContent>
+  </Card>;
+}
 
 export default function Home() {
-  return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
-    </div>
-  );
+  const [menuOpen, setMenuOpen] = useState(false);
+  return <main className="min-h-screen bg-white font-sans text-slate-900 selection:bg-indigo-100 selection:text-indigo-900">
+    <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur"><div className="mx-auto flex h-[72px] max-w-7xl items-center justify-between px-5 sm:px-8"><Logo />
+      <nav aria-label="Main navigation" className="hidden items-center gap-8 md:flex"><a href="#features" className="text-sm text-slate-600 transition hover:text-slate-950">Features</a><a href="#how-it-works" className="text-sm text-slate-600 transition hover:text-slate-950">How it works</a><a href="#faq" className="text-sm text-slate-600 transition hover:text-slate-950">FAQ</a></nav>
+      <div className="hidden md:block"><Button asChild className="h-10 rounded-lg bg-indigo-600 px-4 text-sm shadow-sm hover:bg-indigo-700"><Link href="/dashboard">Live Demo <ArrowRight size={15} /></Link></Button></div>
+      <button className="grid h-10 w-10 place-items-center rounded-lg border border-slate-200 text-slate-600 md:hidden" aria-label={menuOpen ? "Close menu" : "Open menu"} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>{menuOpen ? <X size={19} /> : <Menu size={19} />}</button>
+    </div>{menuOpen && <nav aria-label="Mobile navigation" className="border-t border-slate-100 bg-white px-5 py-4 md:hidden"><div className="mx-auto flex max-w-7xl flex-col gap-1"><a onClick={() => setMenuOpen(false)} href="#features" className="rounded-lg px-3 py-2.5 text-sm text-slate-700 hover:bg-slate-50">Features</a><a onClick={() => setMenuOpen(false)} href="#how-it-works" className="rounded-lg px-3 py-2.5 text-sm text-slate-700 hover:bg-slate-50">How it works</a><a onClick={() => setMenuOpen(false)} href="#faq" className="rounded-lg px-3 py-2.5 text-sm text-slate-700 hover:bg-slate-50">FAQ</a><Link onClick={() => setMenuOpen(false)} href="/dashboard" className="mt-2 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 text-sm font-medium text-white">Live Demo <ArrowRight size={15} /></Link></div></nav>}</header>
+
+    <section className="px-5 pb-16 pt-16 sm:px-8 sm:pb-20 sm:pt-24 lg:pt-28"><div className="mx-auto max-w-7xl"><div className="mx-auto max-w-3xl text-center"><Badge className="rounded-full border-indigo-100 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700"><span className="mr-2 h-1.5 w-1.5 rounded-full bg-indigo-600" />Real-time fraud risk scoring</Badge><h1 className="mt-6 text-[clamp(2.65rem,7vw,4.75rem)] font-semibold leading-[1.04] tracking-[-.055em] text-slate-950">Catch fraud before the transaction settles</h1><p className="mx-auto mt-5 max-w-2xl text-base leading-7 text-slate-600 sm:text-lg">Score every transaction in milliseconds with an explainable rules engine.</p><div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row"><Button asChild className="h-11 w-full rounded-lg bg-indigo-600 px-5 text-sm shadow-sm hover:bg-indigo-700 sm:w-auto"><Link href="/dashboard">View live demo <ArrowRight size={16} /></Link></Button><Button asChild variant="outline" className="h-11 w-full rounded-lg border-slate-200 bg-white px-5 text-sm text-slate-700 hover:bg-slate-50 sm:w-auto"><a href="#how-it-works">Read the architecture <Code2 size={15} /></a></Button></div></div>
+      <div className="mx-auto mt-14 max-w-4xl sm:mt-16"><DashboardPreview /><div className="mt-5 flex flex-wrap items-center justify-center gap-x-7 gap-y-3 text-xs font-medium text-slate-500 sm:gap-x-10"><span><strong className="font-semibold text-slate-800">1,000 TPS</strong> throughput</span><span className="hidden h-3 w-px bg-slate-200 sm:block" /><span><strong className="font-semibold text-slate-800">P99 &lt; 100ms</strong> scoring</span><span className="hidden h-3 w-px bg-slate-200 sm:block" /><span><strong className="font-semibold text-slate-800">500k</strong> events scored</span></div></div>
+    </div></section>
+
+    <section aria-label="Built for fintech teams" className="border-y border-slate-100 bg-slate-50/70 px-5 py-9 sm:px-8"><div className="mx-auto max-w-7xl"><p className="text-center text-xs font-medium uppercase tracking-[.14em] text-slate-400">Built for fintech teams</p><div className="mt-6 flex flex-wrap items-center justify-center gap-x-10 gap-y-5 sm:gap-x-16"><span className="text-sm font-semibold tracking-[.12em] text-slate-400">northstar</span><span className="text-sm font-bold tracking-[.2em] text-slate-400">AURORA</span><span className="text-base font-semibold tracking-tight text-slate-400">finovo</span><span className="text-lg font-black tracking-[-.08em] text-slate-400">arc.</span><span className="text-xs font-bold tracking-[.18em] text-slate-400">MONETA</span><span className="text-sm font-semibold tracking-[.12em] text-slate-400">CIRCUIT</span></div></div></section>
+
+    <section id="features" className="scroll-mt-24 px-5 py-20 sm:px-8 sm:py-24"><div className="mx-auto max-w-7xl"><div className="max-w-xl"><p className="text-xs font-semibold uppercase tracking-[.14em] text-indigo-600">Designed for real-time decisions</p><h2 className="mt-3 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">Clear signals. Confident action.</h2><p className="mt-4 text-base leading-7 text-slate-600">A practical risk layer that gives payment teams the speed and context to act on every transaction.</p></div><div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">{features.map(({ icon: Icon, title, description }) => <Card key={title} className="rounded-2xl !border-slate-200 !bg-white shadow-[0_2px_12px_rgba(15,23,42,.035)] transition-shadow hover:shadow-[0_8px_24px_rgba(15,23,42,.07)]"><CardContent className="p-6"><span className="grid h-10 w-10 place-items-center rounded-xl border border-indigo-100 bg-indigo-50 text-indigo-600"><Icon size={19} strokeWidth={1.8} /></span><h3 className="mt-5 text-base font-semibold text-slate-900">{title}</h3><p className="mt-2 text-sm leading-6 text-slate-600">{description}</p></CardContent></Card>)}</div></div></section>
+
+    <section id="how-it-works" className="scroll-mt-24 border-y border-slate-100 bg-slate-50 px-5 py-20 sm:px-8 sm:py-24"><div className="mx-auto max-w-7xl"><div className="mx-auto max-w-2xl text-center"><p className="text-xs font-semibold uppercase tracking-[.14em] text-indigo-600">How it works</p><h2 className="mt-3 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">Three steps to a clearer decision</h2><p className="mt-4 text-base leading-7 text-slate-600">From incoming payment to actionable signal, with every step visible.</p></div><div className="relative mt-12 grid grid-cols-1 gap-8 md:grid-cols-3 md:gap-6"><div className="absolute left-[16.66%] right-[16.66%] top-6 hidden border-t border-dashed border-slate-300 md:block" />{[{ n: "01", title: "Ingest", text: "Receive transaction events and relevant context through a lightweight stream." }, { n: "02", title: "Score", text: "Apply weighted risk rules and calculate an explainable score in milliseconds." }, { n: "03", title: "Alert", text: "Stream notable signals to your team with the rules and data behind each score." }].map((step) => <div key={step.n} className="relative flex flex-col items-center text-center"><div className="z-10 grid h-12 w-12 place-items-center rounded-full border border-indigo-200 bg-white font-mono text-sm font-semibold text-indigo-600 shadow-sm">{step.n}</div><h3 className="mt-5 text-base font-semibold text-slate-900">{step.title}</h3><p className="mt-2 max-w-xs text-sm leading-6 text-slate-600">{step.text}</p></div>)}</div></div></section>
+
+    <section className="bg-slate-950 px-5 py-14 text-white sm:px-8 sm:py-16"><div className="mx-auto grid max-w-7xl grid-cols-2 gap-x-6 gap-y-9 md:grid-cols-4">{[{ value: "1,000", unit: "events / sec", label: "Steady throughput" }, { value: "< 100", unit: "ms", label: "P99 scoring latency" }, { value: "5–10", unit: "%", label: "Anomaly rate" }, { value: "100", unit: "%", label: "Rules explainable" }].map((metric) => <div key={metric.label} className="border-l border-slate-800 pl-4 sm:pl-6"><div className="font-mono text-3xl font-semibold tracking-tight sm:text-4xl">{metric.value}<span className="ml-1.5 text-base font-medium text-indigo-300">{metric.unit}</span></div><div className="mt-2 text-xs text-slate-400 sm:text-sm">{metric.label}</div></div>)}</div></section>
+
+    <section className="px-5 py-16 sm:px-8 sm:py-20"><div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-6 rounded-2xl bg-slate-950 px-6 py-9 text-white sm:flex-row sm:items-center sm:px-10 sm:py-11"><div><p className="text-xs font-semibold uppercase tracking-[.14em] text-indigo-300">Explore the dashboard</p><h2 className="mt-3 text-2xl font-semibold tracking-tight sm:text-3xl">See it live</h2><p className="mt-2 max-w-lg text-sm leading-6 text-slate-400">Explore the real-time feed, inspect score explanations, and see the risk signals in action.</p></div><Button asChild className="h-11 shrink-0 rounded-lg bg-indigo-600 px-5 text-sm text-white hover:bg-indigo-500"><Link href="/dashboard">Open live demo <ArrowRight size={16} /></Link></Button></div></section>
+
+    <section id="faq" className="scroll-mt-24 px-5 pb-20 pt-6 sm:px-8 sm:pb-24"><div className="mx-auto grid max-w-7xl gap-10 lg:grid-cols-[.75fr_1.25fr] lg:gap-20"><div><p className="text-xs font-semibold uppercase tracking-[.14em] text-indigo-600">FAQ</p><h2 className="mt-3 text-3xl font-semibold tracking-tight text-slate-950">Questions, answered.</h2><p className="mt-4 max-w-sm text-sm leading-6 text-slate-600">A few details about the product, its data, and the way it works.</p><div className="mt-5 flex items-center gap-2 text-sm text-slate-500"><CircleHelp size={16} className="text-indigo-600" />More questions? <a href="https://github.com" className="font-medium text-indigo-600 hover:text-indigo-700">Get in touch <ArrowRight size={13} className="inline" /></a></div></div><div className="divide-y divide-slate-200 rounded-2xl border border-slate-200 bg-white px-5 shadow-sm sm:px-6">{faqs.map((item, index) => <details key={item.q} className="group py-5" open={index === 0}><summary className="flex cursor-pointer list-none items-center justify-between gap-4 text-sm font-medium text-slate-900 marker:hidden [&::-webkit-details-marker]:hidden">{item.q}<ChevronDown size={16} className="shrink-0 text-slate-400 transition-transform group-open:rotate-180" /></summary><p className="max-w-2xl pr-8 pt-3 text-sm leading-6 text-slate-600">{item.a}</p></details>)}</div></div></section>
+
+    <footer className="bg-slate-950 px-5 pb-7 pt-10 text-white sm:px-8"><div className="mx-auto max-w-7xl"><div className="flex flex-col justify-between gap-8 border-b border-slate-800 pb-8 sm:flex-row sm:items-center"><div><Logo inverse /><p className="mt-3 max-w-xs text-xs leading-5 text-slate-400">Real-time payment fraud risk scoring, made clear and actionable.</p></div><nav aria-label="Footer links" className="flex flex-wrap gap-x-6 gap-y-3 text-sm text-slate-400"><a href="https://github.com" className="inline-flex items-center gap-1.5 hover:text-white"><GitBranch size={14} />GitHub</a><a href="/PRD.md" className="hover:text-white">PRD</a><a href="https://linkedin.com" className="hover:text-white">LinkedIn</a><Link href="/dashboard" className="hover:text-white">Live demo</Link></nav></div><div className="flex flex-col justify-between gap-2 pt-5 text-[11px] text-slate-500 sm:flex-row"><span>© 2026 VigilPay. All rights reserved.</span><span>Built for clearer payment decisions.</span></div></div></footer>
+  </main>;
 }

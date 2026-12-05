@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: vigilpay-dashboard }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: vigilpay-dashboard } }
+  template:
+    metadata: { labels: { app: vigilpay-dashboard } }
+    spec:
+      containers:
+        - name: dashboard
+          image: vigilpay/frontend:latest
+          ports: [{ containerPort: 3000 }]

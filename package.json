@@ -1,0 +1,14 @@
+{
+  "name": "vigilpay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "VigilPay - real-time payment fraud risk scoring",
+  "workspaces": ["shared", "backend", "frontend"],
+  "scripts": {
+    "dev:backend": "npm -w backend run dev",
+    "dev:frontend": "npm -w frontend run dev",
+    "sim": "npm -w backend run sim",
+    "typecheck": "npm -w shared run typecheck && npm -w backend run typecheck && npm -w frontend run typecheck",
+    "test": "npm -w shared test && npm -w backend test"
+  }
+}

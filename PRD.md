@@ -1,4 +1,4 @@
-# PulseRisk — Product Requirements Document (PRD)
+# VigilPay — Product Requirements Document (PRD)
 
 **Version:** 1.0 · **Status:** Draft · **Owner:** Saurabh Singh (portfolio project)
 **Target:** SWE internship applications (fintech: PayPal/Stripe/Intuit; general SWE: Salesforce/Microsoft/MongoDB; AI: Matrice AI/Xocket)
@@ -104,4 +104,4 @@ Total 0–100. Alert fires at **≥ 60**. Rules are deterministic and explainabl
 
 - **Fintech (PayPal, Stripe, Intuit, Matrice AI):** domain-first — "Real-time payment-fraud scoring service, rules engine, Redis, Postgres, 1,000 TPS on Kubernetes."
 - **General SWE (Salesforce, Microsoft, MongoDB, Red Hat, Agoda, Qualcomm, Assurant, Xocket):** system-first — "Real-time event-processing system with anomaly detection — REST + WebSocket ingestion, queuing, caching, horizontal scaling."
-- **AI-heavy (Matrice AI, Xocket, Interview Kickstart):** lead with the AI projects; list PulseRisk as an engineering bullet.
+- **AI-heavy (Matrice AI, Xocket, Interview Kickstart):** lead with the AI projects; list VigilPay as an engineering bullet.

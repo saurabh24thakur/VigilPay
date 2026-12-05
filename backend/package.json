@@ -1,23 +1,23 @@
 {
-  "name": "backend",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "@vigilpay/backend",
+  "version": "0.1.0",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -b",
+    "start": "node dist/index.js",
+    "worker": "node dist/worker.js",
+    "sim": "tsx src/simulator/run.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
-  "keywords": [],
-  "type": "commonjs",
   "dependencies": {
-    "cors": "^2.8.6",
-    "dotenv": "^18.0.10",
-    "express": "^5.3.0"
+    "@vigilpay/shared": "file:../shared",
+    "express": "^4.19.0",
+    "ws": "^8.18.0",
+    "pg": "^8.12.0",
+    "redis": "^4.7.0",
+    "dotenv": "^16.4.0"
   },
-  "devDependencies": {
-    "@types/cors": "^2.8.19",
-    "@types/express": "^5.0.6",
-    "@types/node": "^26.6.11",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
-  }
+  "devDependencies": { "typescript": "^5.5.0", "tsx": "^4.16.0", "vitest": "^2.0.0", "@types/express": "^4.17.21", "@types/ws": "^8.5.12", "@types/pg": "^8.11.6" }
 }

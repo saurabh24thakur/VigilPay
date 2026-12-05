@@ -1,0 +1,86 @@
+import { computeScore, RULES } from "@vigilpay/shared";
+import type { RiskScore, RuleContext, TransactionEvent } from "@vigilpay/shared";
+import { getMetrics, recordBroadcast, recordScored } from "../metrics/memory.js";
+import { broadcast } from "../stream.js";
+
+export type DashboardEvent = {
+  id: string;
+  eventId: string;
+  score: { eventId: string; totalScore: number; decision: "approve" | "review" | "decline" };
+  reasons: string[];
+  createdAt: string;
+  transaction: Omit<TransactionEvent, "ts" | "geo"> & { ts: string; geo: string };
+  rules: Array<{ name: string; score: number; weight: number; detail: string }>;
+  latencyMs: number;
+};
+
+export type ScoringResult = { dashboardEvent: DashboardEvent; riskScore: RiskScore };
+type RecentSignal = { event: TransactionEvent; deviceId: string };
+
+const MAX_EVENTS = 1000;
+const recentEvents: DashboardEvent[] = [];
+const cardSignals = new Map<string, RecentSignal[]>();
+
+function loadLocalContext(event: TransactionEvent): RuleContext {
+  const history = (cardSignals.get(event.cardId) ?? []).filter((signal) => event.ts - signal.event.ts < 60_000);
+  return {
+    txCountInWindow: history.length,
+    cardAvgAmount: history.length ? history.reduce((sum, signal) => sum + signal.event.amount, 0) / history.length : 500,
+    lastKnownGeo: history.at(-1)?.event.geo,
+    isNewDevice: ![...cardSignals.values()].flat().some((signal) => signal.deviceId === event.deviceId),
+    accountAgeDays: 90,
+  };
+}
+
+export function evaluateTransaction(event: TransactionEvent, context: RuleContext): ScoringResult {
+  const riskScore = computeScore(event, context);
+  const decision = riskScore.decision === "block" ? "decline" : riskScore.decision === "clear" ? "approve" : "review";
+  return {
+    riskScore,
+    dashboardEvent: {
+      id: event.id,
+      eventId: event.id,
+      score: { eventId: event.id, totalScore: riskScore.totalScore, decision },
+      reasons: riskScore.reasons,
+      createdAt: new Date(event.ts).toISOString(),
+      transaction: {
+        ...event,
+        ts: new Date(event.ts).toISOString(),
+        geo: `${event.geo.lat.toFixed(2)}, ${event.geo.lng.toFixed(2)}`,
+      },
+      rules: RULES.map((rule) => ({
+        name: rule.name,
+        score: riskScore.ruleScores[rule.id] ?? 0,
+        weight: rule.weight / 100,
+        detail: riskScore.ruleScores[rule.id] ? rule.describe(event) : "No signal detected for this transaction.",
+      })),
+      latencyMs: 0,
+    },
+  };
+}
+
+export function publishTransaction(result: ScoringResult, receivedAt: number) {
+  const latencyMs = Math.max(0, performance.now() - receivedAt);
+  result.dashboardEvent.latencyMs = latencyMs;
+  recentEvents.unshift(result.dashboardEvent);
+  if (recentEvents.length > MAX_EVENTS) recentEvents.length = MAX_EVENTS;
+  recordScored(result.riskScore);
+  broadcast(result.dashboardEvent);
+  recordBroadcast(result.riskScore.eventId, result.riskScore, latencyMs);
+  return result.dashboardEvent;
+}
+
+export function scoreTransaction(event: TransactionEvent, receivedAt = Date.now()) {
+  const context = loadLocalContext(event);
+  const result = evaluateTransaction(event, context);
+  const history = (cardSignals.get(event.cardId) ?? []).filter((signal) => event.ts - signal.event.ts < 60_000);
+  history.push({ event, deviceId: event.deviceId });
+  cardSignals.set(event.cardId, history);
+  return publishTransaction(result, receivedAt);
+}
+
+export function getRecentEvents(limit = 100) {
+  return recentEvents.slice(0, Math.min(Math.max(limit, 1), 250));
+}
+
+export { getMetrics };
