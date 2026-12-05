@@ -20,6 +20,7 @@ type RecentSignal = { event: TransactionEvent; deviceId: string };
 const MAX_EVENTS = 1000;
 const recentEvents: DashboardEvent[] = [];
 const cardSignals = new Map<string, RecentSignal[]>();
+const devicesByCard = new Map<string, Set<string>>();
 
 function loadLocalContext(event: TransactionEvent): RuleContext {
   const history = (cardSignals.get(event.cardId) ?? []).filter((signal) => event.ts - signal.event.ts < 60_000);
@@ -27,7 +28,7 @@ function loadLocalContext(event: TransactionEvent): RuleContext {
     txCountInWindow: history.length,
     cardAvgAmount: history.length ? history.reduce((sum, signal) => sum + signal.event.amount, 0) / history.length : 500,
     lastKnownGeo: history.at(-1)?.event.geo,
-    isNewDevice: ![...cardSignals.values()].flat().some((signal) => signal.deviceId === event.deviceId),
+    isNewDevice: !devicesByCard.get(event.cardId)?.has(event.deviceId),
     accountAgeDays: 90,
   };
 }
@@ -76,6 +77,9 @@ export function scoreTransaction(event: TransactionEvent, receivedAt = Date.now(
   const history = (cardSignals.get(event.cardId) ?? []).filter((signal) => event.ts - signal.event.ts < 60_000);
   history.push({ event, deviceId: event.deviceId });
   cardSignals.set(event.cardId, history);
+  const devices = devicesByCard.get(event.cardId) ?? new Set<string>();
+  devices.add(event.deviceId);
+  devicesByCard.set(event.cardId, devices);
   return publishTransaction(result, receivedAt);
 }
 

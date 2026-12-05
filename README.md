@@ -39,4 +39,9 @@ npm run sim
 
 The simulator posts synthetic transactions to `/events` using the development API key. The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
 
-For the production path, set `MEMORY_MODE=false`, configure `REDIS_URL` and `DATABASE_URL`, apply `backend/sql/schema.sql`, build the backend, and run `npm run worker` in a separate backend terminal.
+For the persistent path, set `MEMORY_MODE=false`, configure `DATABASE_URL`, apply `backend/sql/schema.sql`, build the backend, and run `npm run worker` in a separate backend terminal. Redis can use either connection method:
+
+- Upstash REST: set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the database's **REST** tab in the Upstash console. The worker polls Redis Streams over HTTPS because REST does not support blocking `XREAD`.
+- Native Redis protocol: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.
+
+When both are configured, the Upstash REST credentials take precedence. Keep the standard REST token and database URL in `backend/.env`; do not put them in frontend environment files or commit them. The REST worker command is `npm -w backend run worker` from the repository root (or `npm run worker` from `backend`).

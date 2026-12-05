@@ -7,7 +7,7 @@ const velocityCounts = new Map<string, number>();
 const cardTimestamps = new Map<string, number[]>();
 const amountStats = new Map<string, { sum: number; count: number }>();
 const latestByCard = new Map<string, TransactionEvent>();
-const seenDevices = new Set<string>();
+const devicesByCard = new Map<string, Set<string>>();
 
 export function saveMemoryEvent(event: TransactionEvent) {
   if (events.has(event.id)) return;
@@ -20,8 +20,9 @@ export function saveMemoryEvent(event: TransactionEvent) {
   recent.push(event.ts);
   cardTimestamps.set(event.cardId, recent);
   velocityCounts.set(event.cardId, recent.length);
-  seenDevices.add(event.deviceId);
-  console.log(`[memory-db] saved event ${event.id}`);
+  const devices = devicesByCard.get(event.cardId) ?? new Set<string>();
+  devices.add(event.deviceId);
+  devicesByCard.set(event.cardId, devices);
 }
 
 export function saveMemoryScore(score: RiskScore) {
@@ -43,7 +44,7 @@ export function loadMemoryContext(event: TransactionEvent): RuleContext {
     txCountInWindow: velocityCounts.get(event.cardId) ?? 0,
     cardAvgAmount: cardAverage,
     lastKnownGeo: lastEvent?.geo,
-    isNewDevice: !seenDevices.has(event.deviceId),
+    isNewDevice: !devicesByCard.get(event.cardId)?.has(event.deviceId),
     accountAgeDays: 90,
   };
 }

@@ -1,12 +1,12 @@
 import "dotenv/config";
-import { generateEvent } from "./generate.js";
+import { generateEvent, TARGET_ANOMALY_RATE } from "./generate.js";
 
 const TPS = Number(process.env.TPS || 1000);
 const URL = process.env.API_URL || "http://localhost:8080/events";
 const API_KEY = process.env.API_KEY || "dev-key";
 
 async function main() {
-  console.log(`VigilPay simulator: ${TPS} events/sec -> ${URL}`);
+  console.log(`VigilPay simulator: ${TPS} events/sec -> ${URL}; target synthetic anomaly rate ${(TARGET_ANOMALY_RATE * 100).toFixed(1)}%`);
   const delay = 1000 / TPS;
   for (;;) {
     await fetch(URL, {

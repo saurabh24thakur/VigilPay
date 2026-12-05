@@ -50,7 +50,7 @@ export const RULES: RuleDef[] = [
     weight: 15,
     evaluate: (ev, ctx) => {
       const hour = new Date(ev.ts).getHours();
-      const offHours = hour < 6 || hour > 23;
+      const offHours = hour < 6 || hour >= 22;
       return offHours && HIGH_RISK_MCC.has(ev.merchantCategory);
     },
     describe: (ev) => `Off-hours transaction at a high-risk merchant (${ev.merchantCategory})`,

@@ -2,7 +2,7 @@ import { Router } from "express";
 import type { TransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
 import { markReceived, recordError } from "../metrics/memory.js";
-import { enqueue } from "../queue/consumer.js";
+import { enqueue, REDIS_QUEUE_CONFIGURED } from "../queue/consumer.js";
 import { getMetrics, getRecentEvents, scoreTransaction } from "../scoring/service.js";
 
 export const eventsRouter = Router();
@@ -62,11 +62,8 @@ eventsRouter.post("/", async (req, res) => {
   }
   try {
     const scored = scoreTransaction(event, receivedAt);
-    if (process.env.REDIS_URL) {
-      void enqueue(event).catch((error: unknown) => {
-        recordError();
-        console.error("Could not enqueue event for persistence:", error);
-      });
+    if (REDIS_QUEUE_CONFIGURED) {
+      await enqueue(event);
     }
     return res.status(202).json({ accepted: true, id: event.id, score: scored.score });
   } catch (error) {

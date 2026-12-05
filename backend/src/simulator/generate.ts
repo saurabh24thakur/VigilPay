@@ -3,20 +3,63 @@ import { randomUUID } from "node:crypto";
 
 const MERCHANTS = ["Amazon", "Flipkart", "Swiggy", "Uber", "Myntra", "CryptoX", "GiftCardStore", "CasinoBet"];
 const CATEGORIES = ["retail", "food", "travel", "crypto", "gift_cards", "gambling"];
+const DEFAULT_ANOMALY_RATE = 0.075;
+const configuredRate = Number(process.env.TARGET_ANOMALY_RATE ?? DEFAULT_ANOMALY_RATE);
+export const TARGET_ANOMALY_RATE = Number.isFinite(configuredRate) ? Math.min(0.25, Math.max(0, configuredRate)) : DEFAULT_ANOMALY_RATE;
+const MUMBAI = { lat: 19.076, lng: 72.878 };
+const DELHI = { lat: 28.614, lng: 77.209 };
 
-/** Generate a believable synthetic transaction event. */
+type CardProfile = {
+  cardId: string;
+  averageAmount: number;
+  amountTotal: number;
+  amountCount: number;
+  geo: { lat: number; lng: number };
+  deviceId: string;
+  initialized: boolean;
+};
+
+// Reuse a bounded card set so velocity, device, and location rules see realistic per-card history.
+const cards: CardProfile[] = Array.from({ length: 500 }, (_, index) => ({
+  cardId: `card-${index}`,
+  averageAmount: 250 + Math.random() * 1_750,
+  amountTotal: 0,
+  amountCount: 0,
+  geo: MUMBAI,
+  deviceId: `device-${index}-primary`,
+  initialized: false,
+}));
+
+/** Generate synthetic traffic with a configurable, labeled anomaly share (7.5% by default). */
 export function generateEvent(): TransactionEvent {
-  const cat = CATEGORIES[Math.floor(Math.random() * CATEGORIES.length)];
-  const base = Math.random() * 2_000;
-  return {
+  const profile = cards[Math.floor(Math.random() * cards.length)];
+  const injectAnomaly = profile.initialized && Math.random() < TARGET_ANOMALY_RATE;
+  const merchantCategory = CATEGORIES[Math.floor(Math.random() * CATEGORIES.length)];
+  const amount = injectAnomaly
+    ? Math.max(1_000, profile.averageAmount * 5)
+    : profile.averageAmount * (0.75 + Math.random() * 0.5);
+  const geo = injectAnomaly
+    ? profile.geo.lat < 24 ? DELHI : MUMBAI
+    : profile.geo;
+  const deviceId = injectAnomaly ? `device-${profile.cardId}-new-${randomUUID()}` : profile.deviceId;
+
+  const event: TransactionEvent = {
     id: randomUUID(),
     ts: Date.now(),
-    cardId: `card-${Math.floor(Math.random() * 1000)}`,
-    amount: Math.random() < 0.06 ? base * 20 : base, // ~6% anomalous amounts
+    cardId: profile.cardId,
+    amount: Math.round(amount * 100) / 100,
     currency: "INR",
     merchant: MERCHANTS[Math.floor(Math.random() * MERCHANTS.length)],
-    merchantCategory: cat,
-    geo: { lat: 20 + Math.random() * 10, lng: 75 + Math.random() * 10 },
-    deviceId: `dev-${Math.floor(Math.random() * 500)}`,
+    merchantCategory,
+    geo: { ...geo },
+    deviceId,
   };
+
+  profile.amountTotal += event.amount;
+  profile.amountCount += 1;
+  profile.averageAmount = profile.amountTotal / profile.amountCount;
+  profile.geo = event.geo;
+  profile.deviceId = event.deviceId;
+  profile.initialized = true;
+  return event;
 }
