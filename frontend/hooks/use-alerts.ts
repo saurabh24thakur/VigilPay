@@ -9,6 +9,7 @@ export const MOCK_MODE = process.env.NEXT_PUBLIC_MOCK_MODE === "true";
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080").replace(/\/$/, "");
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || API_URL.replace(/^http/, "ws") + "/stream";
 const MAX_ALERTS = 160;
+const ALERT_THRESHOLD = 75;
 
 export type LiveMetrics = {
   totalEvents: number;
@@ -92,7 +93,7 @@ export function useAlerts() {
     setMetrics((current) => ({
       ...current,
       totalEvents: current.totalEvents + 1,
-      anomaliesFlagged: current.anomaliesFlagged + (alert.score.totalScore >= 60 ? 1 : 0),
+      anomaliesFlagged: current.anomaliesFlagged + (alert.score.totalScore >= ALERT_THRESHOLD ? 1 : 0),
       p99Latency: Math.max(current.p99Latency, alert.latencyMs),
       eventsPerSec: Math.round(receivedRef.current.length / 5),
     }));

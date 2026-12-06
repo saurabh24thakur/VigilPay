@@ -28,12 +28,17 @@ function Sparkline({ values }: { values: number[] }) {
   return <svg viewBox="0 0 100 34" preserveAspectRatio="none" className="h-10 w-32" aria-hidden="true"><polyline points={points} fill="none" stroke="#818cf8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 }
 
-function ConnectionChip({ name, status, latencyMs, detail }: { name: string; status: string; latencyMs?: number | null; detail?: string }) {
+function ConnectionChip({ name, status, latencyMs, detail, showLatencyPlaceholder = false }: { name: string; status: string; latencyMs?: number | null; detail?: string; showLatencyPlaceholder?: boolean }) {
   const healthy = status === "connected" || status === "in-memory" || status === "listening";
+  const latencyLabel = latencyMs != null && Number.isFinite(latencyMs) && latencyMs >= 0
+    ? `${latencyMs} ms`
+    : latencyMs != null
+      ? "N/A"
+      : null;
   return <div className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-3 shadow-[0_8px_28px_rgba(0,0,0,.14)]">
     <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${healthy ? "bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,.35)]" : "bg-rose-400"}`} />
     <div className="min-w-0 flex-1"><div className="text-xs font-semibold text-zinc-100">{name}</div><div className={`mt-0.5 truncate text-[11px] ${healthy ? "text-emerald-300" : "text-rose-300"}`}>{status}{detail ? ` · ${detail}` : ""}</div></div>
-    {latencyMs != null && <span className="shrink-0 font-mono text-xs text-zinc-400">{latencyMs} ms</span>}
+    {(latencyLabel != null || showLatencyPlaceholder) && <span className="shrink-0 font-mono text-xs text-zinc-400">{latencyLabel ?? "N/A"}</span>}
   </div>;
 }
 
@@ -83,16 +88,44 @@ export default function AdminPage() {
   useEffect(() => {
     let socket: WebSocket | null = null;
     let retryTimer = 0;
+    let pingTimer = 0;
     let closed = false;
+    let pingSentAt: number | null = null;
+
+    const sendPing = () => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      pingSentAt = Date.now();
+      socket.send(JSON.stringify({ type: "ping", ts: pingSentAt }));
+    };
+
     const connect = () => {
       if (closed) return;
-      const started = performance.now();
       setWsState({ status: "connecting", latencyMs: null });
       try {
         socket = new WebSocket(WS_URL);
-        socket.onopen = () => setWsState({ status: "connected", latencyMs: Number((performance.now() - started).toFixed(1)) });
+        socket.onopen = () => {
+          setWsState({ status: "connected", latencyMs: null });
+          sendPing();
+          pingTimer = window.setInterval(sendPing, 2_500);
+        };
+        socket.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as { type?: string; ts?: number };
+            if (payload.type !== "pong" || typeof payload.ts !== "number") return;
+            if (pingSentAt == null || payload.ts !== pingSentAt) return;
+            const latency = Date.now() - pingSentAt;
+            if (latency >= 0 && Number.isFinite(latency)) {
+              setWsState({ status: "connected", latencyMs: Number(latency.toFixed(1)) });
+            }
+          } catch {
+            // Ignore non-JSON stream messages used by the dashboard feed.
+          }
+        };
         socket.onerror = () => socket?.close();
         socket.onclose = () => {
+          window.clearInterval(pingTimer);
+          pingTimer = 0;
+          pingSentAt = null;
           setWsState({ status: "disconnected", latencyMs: null });
           if (!closed) retryTimer = window.setTimeout(connect, 2_000);
         };
@@ -102,7 +135,12 @@ export default function AdminPage() {
       }
     };
     connect();
-    return () => { closed = true; window.clearTimeout(retryTimer); socket?.close(); };
+    return () => {
+      closed = true;
+      window.clearTimeout(retryTimer);
+      window.clearInterval(pingTimer);
+      socket?.close();
+    };
   }, []);
 
   const counters = status?.counters;
@@ -123,7 +161,7 @@ export default function AdminPage() {
       <section aria-label="Connection status" className="grid gap-3 sm:grid-cols-3">
         <ConnectionChip name="Redis" status={status?.connections.redis.status ?? "checking"} latencyMs={status?.connections.redis.status === "in-memory" ? null : status?.connections.redisDataPath.p95} detail={status?.connections.redis.status === "in-memory" ? "local queue" : `Lua/pipeline P95 · ${status?.connections.redisDataPath.samples ?? 0} batches`} />
         <ConnectionChip name="Postgres" status={status?.connections.postgres.status ?? "checking"} latencyMs={status?.connections.postgres.latencyMs} detail={status?.connections.postgres.status === "in-memory" ? "local storage" : undefined} />
-        <ConnectionChip name="WebSocket" status={wsState.status === "connected" ? "connected" : wsState.status} latencyMs={wsState.latencyMs} detail={`${wsClients} client${wsClients === 1 ? "" : "s"}`} />
+        <ConnectionChip name="WebSocket" status={wsState.status === "connected" ? "connected" : wsState.status} latencyMs={wsState.latencyMs} detail={`${wsClients} client${wsClients === 1 ? "" : "s"}`} showLatencyPlaceholder />
       </section>
 
       <section aria-label="Queue health" className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">

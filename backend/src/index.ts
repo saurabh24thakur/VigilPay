@@ -37,6 +37,17 @@ app.use((error: unknown, req: express.Request, res: express.Response, _next: exp
 
 const server = createServer(app);
 const wss = new WebSocketServer({ server, path: "/stream" });
+wss.on("connection", (socket) => {
+  socket.on("message", (data) => {
+    try {
+      const payload = JSON.parse(data.toString()) as { type?: string; ts?: number };
+      if (payload.type !== "ping" || typeof payload.ts !== "number") return;
+      socket.send(JSON.stringify({ type: "pong", ts: payload.ts, serverTs: Date.now() }));
+    } catch {
+      // Ignore non-JSON and non-control messages from clients.
+    }
+  });
+});
 bindStream(wss);
 
 if (process.env.RUN_QUEUE_WORKER !== "false" && (MEMORY_MODE || REDIS_QUEUE_CONFIGURED)) {
