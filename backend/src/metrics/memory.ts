@@ -32,7 +32,12 @@ export function getReceivedAt(eventId: string) {
   return receivedAt.get(eventId) ?? Date.now();
 }
 
+export function ensureReceived(eventId: string) {
+  return receivedAt.has(eventId) ? receivedAt.get(eventId)! : markReceived(eventId);
+}
+
 export function recordScored(score: RiskScore) {
+  if (scored >= received) return;
   scored += 1;
   for (const ruleId of Object.keys(score.ruleScores)) {
     ruleFires.set(ruleId, (ruleFires.get(ruleId) ?? 0) + 1);

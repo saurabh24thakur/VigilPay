@@ -39,11 +39,12 @@ npm run sim
 
 The simulator posts synthetic transactions to `/events` using the development API key. It sends concurrent batches, checks HTTP responses, and reports accepted/rejected totals and measured throughput. Configure the target with `TPS`, `BATCH_SIZE`, `API_URL`, and `MAX_EVENTS` (set `MAX_EVENTS` for a bounded run). The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
 
-For the persistent path, set `MEMORY_MODE=false`, configure `DATABASE_URL` and one Redis connection, then apply `backend/sql/schema.sql`. When Redis is configured, the API starts the stream consumer automatically. You can also run `npm run worker` from `backend` as a separate consumer; Redis consumer groups distribute batches between consumers.
+For the persistent local path, set `MEMORY_MODE=false`, `DATABASE_URL=postgres://vigilpay:vigilpay@localhost:5432/vigilpay`, and `REDIS_URL=redis://localhost:6379`, then run `docker compose up -d postgres redis` and apply `backend/sql/schema.sql`. The stream worker flushes batches of up to 500. When Redis is configured, the API starts a consumer automatically; a separate worker can also join the Redis consumer group.
 
 For sub-millisecond local service hops, start the bundled Postgres and Redis services with `docker compose up -d postgres redis` from the repository root. The compose network addresses are `postgres:5432` and `redis:6379` for containers; local processes can connect through `localhost:5432` and `localhost:6379`.
 
+- Local Redis: start it with `docker compose up -d redis`, then set `REDIS_URL=redis://localhost:6379` in `backend/.env`. A native `REDIS_URL` takes precedence over Upstash credentials, so local Redis works even when those credentials remain in `.env`.
 - Upstash REST: set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the database's **REST** tab in the Upstash console. The worker polls Redis Streams over HTTPS because REST does not support blocking `XREAD`.
-- Native Redis protocol: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.
+- Native remote Redis: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.
 
-When both are configured, the Upstash REST credentials take precedence. Keep the standard REST token and database URL in `backend/.env`; do not put them in frontend environment files or commit them. The REST worker command is `npm -w backend run worker` from the repository root (or `npm run worker` from `backend`).
+Keep the standard REST token and database URL in `backend/.env`; do not put them in frontend environment files or commit them. The standalone worker command is `npm -w backend run worker` from the repository root (or `npm run worker` from `backend`).

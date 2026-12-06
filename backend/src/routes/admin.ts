@@ -27,8 +27,8 @@ adminRouter.get("/status", async (_req, res) => {
       consumed: queue.consumed,
     },
     counters: {
-      received: metrics.received,
-      scored: metrics.scored,
+      received: queue.received,
+      scored: queue.scored,
       alerts: metrics.alerts,
       dropped: health.dropped,
       validationRejected: health.validationRejected,

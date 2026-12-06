@@ -7,7 +7,7 @@ import { eventsRouter } from "./routes/events.js";
 import { bindStream } from "./stream.js";
 import { MEMORY_MODE } from "./config.js";
 import { getMetrics } from "./metrics/memory.js";
-import { REDIS_QUEUE_CONFIGURED, runConsumer } from "./queue/consumer.js";
+import { REDIS_QUEUE_CONFIGURED, runConsumerSupervisor } from "./queue/consumer.js";
 import { recordError, recordValidationRejected } from "./metrics/memory.js";
 import { adminRouter } from "./routes/admin.js";
 
@@ -41,10 +41,7 @@ const wss = new WebSocketServer({ server, path: "/stream" });
 bindStream(wss);
 
 if (MEMORY_MODE || REDIS_QUEUE_CONFIGURED) {
-  void runConsumer().catch((error: unknown) => {
-    console.error("Queue worker stopped:", error);
-    process.exitCode = 1;
-  });
+  void runConsumerSupervisor();
 }
 
 const PORT = Number(process.env.PORT || 8080);
