@@ -1,5 +1,7 @@
 import { createClient } from "redis";
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { ALERT_THRESHOLD } from "@vigilpay/shared";
 import type { TransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
 import { saveBatch, saveScore, saveEvent, saveAlert } from "../db/postgres.js";
@@ -11,14 +13,36 @@ import { evaluateTransaction, publishTransaction } from "../scoring/service.js";
 
 type RedisClient = ReturnType<typeof createClient>;
 let redis: RedisClient | undefined;
-const STREAM = "vigilpay:events";
+export const STREAM = process.env.WORKER_STREAM || "vigilpay:events";
 const STREAM_BATCH_SIZE = 500;
-const STREAM_GROUP = "vigilpay:workers";
-const STREAM_CONSUMER = process.env.WORKER_CONSUMER_NAME || `worker-${randomUUID()}`;
-const WORKER_CONSUMED = "vigilpay:ops:worker:consumed";
-const WORKER_ERRORS = "vigilpay:ops:worker:errors";
-const WORKER_RECENT_ERRORS = "vigilpay:ops:worker:recent-errors";
-const WORKER_HEARTBEAT = "vigilpay:ops:worker:heartbeat";
+export const GROUP = process.env.WORKER_GROUP || "vigilpay:workers";
+export function createConsumerName(host: string, pid: number) {
+  return `${host}-worker-${pid}`;
+}
+export const consumerName = createConsumerName(process.env.HOSTNAME || process.env.COMPUTERNAME || hostname(), process.pid);
+const OPS_PREFIX = STREAM === "vigilpay:events" && GROUP === "vigilpay:workers"
+  ? "vigilpay:ops"
+  : `${STREAM}:${GROUP}:ops`;
+const WORKER_CONSUMED = `${OPS_PREFIX}:worker:consumed`;
+const WORKER_ERRORS = `${OPS_PREFIX}:worker:errors`;
+const WORKER_RECENT_ERRORS = `${OPS_PREFIX}:worker:recent-errors`;
+const WORKER_SCORED_WINDOW = `${OPS_PREFIX}:{window}:scored`;
+const WORKER_ALERTS_WINDOW = `${OPS_PREFIX}:{window}:alerts`;
+const RECORD_SCORE_WINDOW_LUA = `
+local now = tonumber(ARGV[1])
+local cutoff = now - 60000
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff)
+for index = 2, #ARGV, 2 do
+  local eventId = ARGV[index]
+  local isAlert = ARGV[index + 1]
+  redis.call('ZADD', KEYS[1], 'NX', now, eventId)
+  if isAlert == '1' then redis.call('ZADD', KEYS[2], 'NX', now, eventId) end
+end
+redis.call('PEXPIRE', KEYS[1], 120000)
+redis.call('PEXPIRE', KEYS[2], 120000)
+return 1
+`;
 let redisConnect: Promise<void> | undefined;
 let memoryEventsProcessed = 0;
 
@@ -81,7 +105,39 @@ const loadRedisContext = createRedisContextLoader(async (script, keys, args) => 
   }
 });
 
-type QueueHealth = { depth: number; consumerLag: number; produced: number; consumed: number; activeWorkers: number; redis: { status: string; latencyMs: number | null }; workerErrors: number; recentErrors: Array<{ ts: string; message: string; stack: string | null }> };
+type QueueHealth = { depth: number; consumerLag: number; produced: number; consumed: number; receivedLast60s: number; scoredLast60s: number; alertsLast60s: number; activeWorkers: number; redis: { status: string; latencyMs: number | null }; workerErrors: number; recentErrors: Array<{ ts: string; message: string; stack: string | null }> };
+const queueTotalsSamples: Array<{ at: number; produced: number; consumed: number }> = [];
+
+function withQueueWindow(health: Omit<QueueHealth, "receivedLast60s" | "scoredLast60s" | "alertsLast60s">, scoredLast60s?: number, alertsLast60s = 0): QueueHealth {
+  const now = Date.now();
+  queueTotalsSamples.push({ at: now, produced: health.produced, consumed: health.consumed });
+  const cutoff = now - 60_000;
+  while (queueTotalsSamples.length > 2 && queueTotalsSamples[1].at <= cutoff) queueTotalsSamples.shift();
+  const baseline = queueTotalsSamples[0];
+  return {
+    ...health,
+    receivedLast60s: baseline ? Math.max(0, health.produced - baseline.produced) : 0,
+    scoredLast60s: scoredLast60s ?? (baseline ? Math.max(0, health.consumed - baseline.consumed) : 0),
+    alertsLast60s,
+  };
+}
+
+async function readScoringWindow(now = Date.now()) {
+  const cutoff = String(now - 60_000);
+  if (hasUpstashRest) {
+    const [scored, alerts] = await upstashPipeline([
+      ["ZCOUNT", WORKER_SCORED_WINDOW, cutoff, "+inf"],
+      ["ZCOUNT", WORKER_ALERTS_WINDOW, cutoff, "+inf"],
+    ]);
+    return { scored: Number(scored) || 0, alerts: Number(alerts) || 0 };
+  }
+  const client = getRedisClient();
+  const [scored, alerts] = await Promise.all([
+    client.zCount(WORKER_SCORED_WINDOW, cutoff, "+inf"),
+    client.zCount(WORKER_ALERTS_WINDOW, cutoff, "+inf"),
+  ]);
+  return { scored, alerts };
+}
 
 function parseWorkerErrors(values: string[]) {
   return values.flatMap((value) => {
@@ -107,11 +163,28 @@ function redisGroupDepth(groups: unknown): number {
     } else if (group && typeof group === "object") {
       for (const [key, value] of Object.entries(group)) fields.set(key, value);
     }
-    if (fields.get("name") === STREAM_GROUP) {
+    if (fields.get("name") === GROUP) {
       return Math.max(0, Number(fields.get("pending") ?? 0) + Number(fields.get("lag") ?? 0));
     }
   }
   return 0;
+}
+
+function activeRedisConsumers(consumers: unknown, activeWithinMs = 30_000): number {
+  if (!Array.isArray(consumers)) return 0;
+  return consumers.reduce((active, consumer) => {
+    const fields = new Map<string, unknown>();
+    if (Array.isArray(consumer)) {
+      for (let index = 0; index + 1 < consumer.length; index += 2) {
+        fields.set(String(consumer[index]), consumer[index + 1]);
+      }
+    } else if (consumer instanceof Map) {
+      for (const [key, value] of consumer) fields.set(String(key), value);
+    } else if (consumer && typeof consumer === "object") {
+      for (const [key, value] of Object.entries(consumer)) fields.set(key, value);
+    }
+    return Number(fields.get("idle")) <= activeWithinMs ? active + 1 : active;
+  }, 0);
 }
 
 export async function getQueueHealth(): Promise<QueueHealth> {
@@ -120,7 +193,8 @@ export async function getQueueHealth(): Promise<QueueHealth> {
     const configured = hasUpstashRest || Boolean(process.env.REDIS_URL);
     let redis = { status: "in-memory", latencyMs: null as number | null };
     if (configured) redis = await pingRedis();
-    return {
+    const metrics = getMetrics();
+    return withQueueWindow({
       depth: Math.max(0, local.produced - local.consumed),
       consumerLag: Math.max(0, local.produced - local.consumed),
       produced: local.produced,
@@ -129,33 +203,34 @@ export async function getQueueHealth(): Promise<QueueHealth> {
       redis,
       workerErrors: 0,
       recentErrors: [],
-    };
+    }, metrics.scoredLast60s, metrics.alertsLast60s);
   }
 
   try {
     if (hasUpstashRest) {
       const redis = await pingRedis();
       if (redis.status !== "connected") throw new Error("Redis ping failed");
-      const [groupInfo, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+      const [groupInfo, consumersRaw, consumedRaw, errorsRaw, recentRaw] = await Promise.all([
         upstashCommand<unknown>("XINFO", "GROUPS", STREAM),
+        upstashCommand<unknown>("XINFO", "CONSUMERS", STREAM, GROUP),
         upstashCommand<string | null>("GET", WORKER_CONSUMED),
-        upstashCommand<string | null>("GET", WORKER_HEARTBEAT),
         upstashCommand<string | null>("GET", WORKER_ERRORS),
         upstashCommand<string[]>("LRANGE", WORKER_RECENT_ERRORS, "0", "19"),
       ]);
       const consumed = Number(consumedRaw) || 0;
       const depth = redisGroupDepth(groupInfo);
       const produced = consumed + depth;
-      return {
+      const scoringWindow = await readScoringWindow();
+      return withQueueWindow({
         depth,
         consumerLag: depth,
         produced,
         consumed,
-        activeWorkers: heartbeat === "1" ? 1 : 0,
+        activeWorkers: activeRedisConsumers(consumersRaw),
         redis,
         workerErrors: Number(errorsRaw) || 0,
         recentErrors: parseWorkerErrors(recentRaw ?? []),
-      };
+      }, scoringWindow.scored, scoringWindow.alerts);
     }
 
     await connectRedis();
@@ -163,30 +238,34 @@ export async function getQueueHealth(): Promise<QueueHealth> {
     const started = performance.now();
     await client.ping();
     const redis = { status: "connected", latencyMs: Number((performance.now() - started).toFixed(2)) };
-    const [groups, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+    const [groups, consumersRaw, consumedRaw, errorsRaw, recentRaw] = await Promise.all([
       client.sendCommand(["XINFO", "GROUPS", STREAM]),
+      client.sendCommand(["XINFO", "CONSUMERS", STREAM, GROUP]),
       client.get(WORKER_CONSUMED),
-      client.get(WORKER_HEARTBEAT),
       client.get(WORKER_ERRORS),
       client.lRange(WORKER_RECENT_ERRORS, 0, 19),
     ]);
     const consumed = Number(consumedRaw) || 0;
     const depth = redisGroupDepth(groups);
     const produced = consumed + depth;
-    return {
+    const scoringWindow = await readScoringWindow();
+    return withQueueWindow({
       depth,
       consumerLag: depth,
       produced,
       consumed,
-      activeWorkers: heartbeat === "1" ? 1 : 0,
+      activeWorkers: activeRedisConsumers(consumersRaw),
       redis,
       workerErrors: Number(errorsRaw) || 0,
       recentErrors: parseWorkerErrors(recentRaw ?? []),
-    };
+    }, scoringWindow.scored, scoringWindow.alerts);
   } catch (error) {
     const redis = await pingRedis();
     const normalized = error instanceof Error ? error : new Error(String(error));
-    return {
+    const scoringWindow = redis.status === "connected"
+      ? await readScoringWindow().catch(() => ({ scored: 0, alerts: 0 }))
+      : { scored: 0, alerts: 0 };
+    return withQueueWindow({
       depth: Math.max(0, local.produced - local.consumed),
       consumerLag: Math.max(0, local.produced - local.consumed),
       produced: local.produced,
@@ -195,7 +274,7 @@ export async function getQueueHealth(): Promise<QueueHealth> {
       redis,
       workerErrors: 1,
       recentErrors: [{ ts: new Date().toISOString(), message: normalized.message, stack: normalized.stack ?? null }],
-    };
+    }, scoringWindow.scored, scoringWindow.alerts);
   }
 }
 async function pingRedis() {
@@ -213,27 +292,28 @@ async function pingRedis() {
   }
 }
 
-async function writeWorkerHeartbeat() {
-  try {
-    if (hasUpstashRest) await upstashCommand<string>("SET", WORKER_HEARTBEAT, "1", "EX", "30");
-    else if (redis?.isOpen) await redis.set(WORKER_HEARTBEAT, "1", { EX: 30 });
-  } catch {
-    // A transient heartbeat failure should not interrupt event processing.
-  }
-}
-
 async function markBatchConsumed(ids: string[]) {
   if (!ids.length) return;
+  let acknowledged = 0;
   if (hasUpstashRest) {
-    const acknowledged = await upstashCommand<number>("XACK", STREAM, STREAM_GROUP, ...ids);
-    if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
-    await upstashPipeline([["INCRBY", WORKER_CONSUMED, ids.length]]);
+    acknowledged = await upstashCommand<number>("XACK", STREAM, GROUP, ...ids);
+    if (acknowledged > 0) await upstashPipeline([["INCRBY", WORKER_CONSUMED, acknowledged]]);
   } else if (redis?.isOpen) {
-    const acknowledged = await redis.xAck(STREAM, STREAM_GROUP, ids);
-    if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
-    await redis.incrBy(WORKER_CONSUMED, ids.length);
+    acknowledged = await redis.xAck(STREAM, GROUP, ids);
+    if (acknowledged > 0) await redis.incrBy(WORKER_CONSUMED, acknowledged);
   }
-  for (let index = 0; index < ids.length; index += 1) recordConsumed();
+  for (let index = 0; index < acknowledged; index += 1) recordConsumed();
+}
+
+async function recordBatchScoreWindow(batch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>) {
+  if (!batch.length) return;
+  const args = [String(Date.now()), ...batch.flatMap(({ event, result }) => [event.id, result.riskScore.totalScore >= ALERT_THRESHOLD ? "1" : "0"])];
+  if (hasUpstashRest) {
+    await upstashCommand("EVAL", RECORD_SCORE_WINDOW_LUA, 2, WORKER_SCORED_WINDOW, WORKER_ALERTS_WINDOW, ...args);
+    return;
+  }
+  await connectRedis();
+  await getRedisClient().eval(RECORD_SCORE_WINDOW_LUA, { keys: [WORKER_SCORED_WINDOW, WORKER_ALERTS_WINDOW], arguments: args });
 }
 
 async function upstashPipeline(commands: Array<Array<string | number>>) {
@@ -315,8 +395,8 @@ type StreamEntry = { id: string; eventJson: string };
 
 async function ensureStreamGroup() {
   try {
-    if (hasUpstashRest) await upstashCommand("XGROUP", "CREATE", STREAM, STREAM_GROUP, "0", "MKSTREAM");
-    else await getRedisClient().xGroupCreate(STREAM, STREAM_GROUP, "0", { MKSTREAM: true });
+    if (hasUpstashRest) await upstashCommand("XGROUP", "CREATE", STREAM, GROUP, "0", "MKSTREAM");
+    else await getRedisClient().xGroupCreate(STREAM, GROUP, "0", { MKSTREAM: true });
   } catch (error) {
     if (!(error instanceof Error) || !error.message.includes("BUSYGROUP")) throw error;
   }
@@ -336,10 +416,10 @@ function parseUpstashEntries(response: unknown): StreamEntry[] {
 
 async function readStreamBatch(): Promise<StreamEntry[]> {
   if (hasUpstashRest) {
-    const result = await upstashCommand<unknown>("XREADGROUP", "GROUP", STREAM_GROUP, STREAM_CONSUMER, "COUNT", String(STREAM_BATCH_SIZE), "STREAMS", STREAM, ">");
+    const result = await upstashCommand<unknown>("XREADGROUP", "GROUP", GROUP, consumerName, "COUNT", String(STREAM_BATCH_SIZE), "STREAMS", STREAM, ">");
     return parseUpstashEntries(result);
   }
-  const result = await getRedisClient().xReadGroup(STREAM_GROUP, STREAM_CONSUMER, [{ key: STREAM, id: ">" }], { COUNT: STREAM_BATCH_SIZE, BLOCK: 1000 });
+  const result = await getRedisClient().xReadGroup(GROUP, consumerName, [{ key: STREAM, id: ">" }], { COUNT: STREAM_BATCH_SIZE, BLOCK: 200 });
   return (result ?? []).flatMap((stream) => stream.messages.flatMap((message) => {
     const eventJson = message.message.event;
     return typeof eventJson === "string" ? [{ id: message.id, eventJson }] : [];
@@ -348,8 +428,8 @@ async function readStreamBatch(): Promise<StreamEntry[]> {
 
 async function claimAbandonedBatch(): Promise<StreamEntry[]> {
   const result = hasUpstashRest
-    ? await upstashCommand<unknown>("XAUTOCLAIM", STREAM, STREAM_GROUP, STREAM_CONSUMER, "30000", "0-0", "COUNT", String(STREAM_BATCH_SIZE))
-    : await getRedisClient().sendCommand(["XAUTOCLAIM", STREAM, STREAM_GROUP, STREAM_CONSUMER, "30000", "0-0", "COUNT", String(STREAM_BATCH_SIZE)]);
+    ? await upstashCommand<unknown>("XAUTOCLAIM", STREAM, GROUP, consumerName, "30000", "0-0", "COUNT", String(STREAM_BATCH_SIZE))
+    : await getRedisClient().sendCommand(["XAUTOCLAIM", STREAM, GROUP, consumerName, "30000", "0-0", "COUNT", String(STREAM_BATCH_SIZE)]);
   if (!Array.isArray(result) || !Array.isArray(result[1])) return [];
   return parseUpstashEntries([[STREAM, result[1] as Array<[string, string[]]>]]);
 }
@@ -364,10 +444,14 @@ async function processStreamBatch(entries: StreamEntry[]) {
     result: evaluateTransaction(event, contexts[index]),
     receivedAt: ensureReceived(event.id),
   }));
-  await saveBatch(batch.map((item) => item.event), batch.map((item) => item.result.riskScore));
+  const insertedIds = new Set(await saveBatch(batch.map((item) => item.event), batch.map((item) => item.result.riskScore)));
+  await recordBatchScoreWindow(batch);
   // Acknowledge exactly this committed batch so failures remain pending for retry.
+  // Redis XACK requires the individual stream IDs; it does not ack a cumulative range.
   await markBatchConsumed(batch.map((item) => item.id));
-  for (const item of batch) publishTransaction(item.result, item.receivedAt);
+  for (const item of batch) {
+    if (insertedIds.delete(item.event.id)) publishTransaction(item.result, item.receivedAt);
+  }
 }
 
 /** Keep transient Redis/bootstrap failures from taking down the API process. */
@@ -402,7 +486,7 @@ export async function runConsumer() {
         const result = evaluateTransaction(event, loadMemoryContext(event));
         await saveEvent(event);
         await saveScore(result.riskScore);
-        if (result.riskScore.totalScore >= 60) await saveAlert(result.riskScore);
+        if (result.riskScore.totalScore >= ALERT_THRESHOLD) await saveAlert(result.riskScore);
         publishTransaction(result, receivedAt);
         recordConsumed();
         memoryEventsProcessed += 1;
@@ -421,8 +505,6 @@ export async function runConsumer() {
     console.log("VigilPay Upstash REST Streams worker started");
     await ensureStreamGroup();
     let lastClaimAt = 0;
-    void writeWorkerHeartbeat();
-    setInterval(() => void writeWorkerHeartbeat(), 10_000).unref();
     for (;;) {
       try {
         let entries: StreamEntry[] = [];
@@ -450,8 +532,6 @@ export async function runConsumer() {
   console.log("VigilPay Redis worker started");
   await ensureStreamGroup();
   let lastClaimAt = 0;
-  void writeWorkerHeartbeat();
-  setInterval(() => void writeWorkerHeartbeat(), 10_000).unref();
   for (;;) {
     try {
       let entries: StreamEntry[] = [];

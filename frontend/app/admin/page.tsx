@@ -121,7 +121,7 @@ export default function AdminPage() {
       {fetchError && <div role="status" className="flex items-center gap-2 rounded-xl border border-rose-500/20 bg-rose-500/5 px-4 py-3 text-sm text-rose-300"><CircleAlert size={16} />{fetchError}</div>}
 
       <section aria-label="Connection status" className="grid gap-3 sm:grid-cols-3">
-        <ConnectionChip name="Redis" status={status?.connections.redis.status ?? "checking"} latencyMs={status?.connections.redis.latencyMs} detail={status?.connections.redis.status === "in-memory" ? "local queue" : "health PING"} />
+        <ConnectionChip name="Redis" status={status?.connections.redis.status ?? "checking"} latencyMs={status?.connections.redis.status === "in-memory" ? null : status?.connections.redisDataPath.p95} detail={status?.connections.redis.status === "in-memory" ? "local queue" : `Lua/pipeline P95 · ${status?.connections.redisDataPath.samples ?? 0} batches`} />
         <ConnectionChip name="Postgres" status={status?.connections.postgres.status ?? "checking"} latencyMs={status?.connections.postgres.latencyMs} detail={status?.connections.postgres.status === "in-memory" ? "local storage" : undefined} />
         <ConnectionChip name="WebSocket" status={wsState.status === "connected" ? "connected" : wsState.status} latencyMs={wsState.latencyMs} detail={`${wsClients} client${wsClients === 1 ? "" : "s"}`} />
       </section>
@@ -132,7 +132,7 @@ export default function AdminPage() {
       </section>
 
       <section aria-label="Event counters" className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-        <p className="col-span-2 text-xs text-zinc-500 sm:col-span-3 xl:col-span-6">Received and scored: last 60 seconds in this API process · other counters: cumulative since API start</p>
+        <p className="col-span-2 text-xs text-zinc-500 sm:col-span-3 xl:col-span-6">Received, scored, and alerts: last 60 seconds across the consumer group · drops, rejects, and errors: cumulative</p>
         <MetricCard label="Received" value={counters?.received.toLocaleString() ?? "—"} icon={Radio} />
         <MetricCard label="Scored" value={counters?.scored.toLocaleString() ?? "—"} icon={ShieldCheck} />
         <MetricCard label="Alerts" value={counters?.alerts.toLocaleString() ?? "—"} icon={CircleAlert} tone="text-amber-300" />

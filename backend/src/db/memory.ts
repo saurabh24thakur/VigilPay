@@ -11,7 +11,7 @@ const devicesByCard = new Map<string, Set<string>>();
 const createdByCard = new Map<string, number>();
 
 export function saveMemoryEvent(event: TransactionEvent) {
-  if (events.has(event.id)) return;
+  if (events.has(event.id)) return false;
   events.set(event.id, event);
   const stats = amountStats.get(event.cardId) ?? { sum: 0, count: 0 };
   amountStats.set(event.cardId, { sum: stats.sum + event.amount, count: stats.count + 1 });
@@ -24,6 +24,7 @@ export function saveMemoryEvent(event: TransactionEvent) {
   const devices = devicesByCard.get(event.cardId) ?? new Set<string>();
   devices.add(event.deviceId);
   devicesByCard.set(event.cardId, devices);
+  return true;
 }
 
 export function saveMemoryScore(score: RiskScore) {

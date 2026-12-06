@@ -4,6 +4,7 @@ import { pingPostgres } from "../db/postgres.js";
 import { getHealthState, getMetrics } from "../metrics/memory.js";
 import { getQueueHealth } from "../queue/consumer.js";
 import { getWsClientCount } from "../stream.js";
+import { MEMORY_MODE } from "../config.js";
 
 export const adminRouter = Router();
 
@@ -27,9 +28,9 @@ adminRouter.get("/status", async (_req, res) => {
       consumed: queue.consumed,
     },
     counters: {
-      received: metrics.receivedLast60s,
-      scored: metrics.scoredLast60s,
-      alerts: metrics.alerts,
+      received: queue.receivedLast60s,
+      scored: queue.scoredLast60s,
+      alerts: MEMORY_MODE ? metrics.alerts : queue.alertsLast60s,
       dropped: health.dropped,
       validationRejected: health.validationRejected,
       errors: metrics.errors + queue.workerErrors,

@@ -16,6 +16,9 @@ local longitude = ARGV[7]
 local defaultAverage = tonumber(ARGV[8])
 local cardTtlMs = tonumber(ARGV[9])
 
+local savedContext = redis.call('GET', KEYS[7])
+if savedContext then return cjson.decode(savedContext) end
+
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ts - velocityWindow)
 
 local amountSum = tonumber(redis.call('GET', KEYS[2])) or 0
@@ -44,14 +47,17 @@ end
 redis.call('PEXPIRE', KEYS[1], velocityWindow * 2)
 for index = 2, 6 do redis.call('PEXPIRE', KEYS[index], cardTtlMs) end
 
-return {
+local context = {
   tostring(redis.call('ZCARD', KEYS[1])),
   tostring(average),
   lastLatitude,
   lastLongitude,
   tostring(isNewDevice),
-  tostring(accountAgeDays)
+  tostring(accountAgeDays),
+  tostring(inserted)
 }
+redis.call('SET', KEYS[7], cjson.encode(context), 'PX', cardTtlMs)
+return context
 `;
 
 type EvalScript = (script: string, keys: string[], args: string[]) => Promise<unknown>;
@@ -67,6 +73,7 @@ export function createRedisContextLoader(evalScript: EvalScript, evalBatch?: Eva
       `${cardKey}:devices`,
       `${cardKey}:geo`,
       `${cardKey}:created`,
+      `${cardKey}:event:${encodeURIComponent(event.id)}`,
     ];
     const args = [
       String(event.ts),

@@ -1,5 +1,4 @@
 import "dotenv/config";
-import "dotenv/config";
 import express from "express";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
@@ -40,7 +39,7 @@ const server = createServer(app);
 const wss = new WebSocketServer({ server, path: "/stream" });
 bindStream(wss);
 
-if (MEMORY_MODE || REDIS_QUEUE_CONFIGURED) {
+if (process.env.RUN_QUEUE_WORKER !== "false" && (MEMORY_MODE || REDIS_QUEUE_CONFIGURED)) {
   void runConsumerSupervisor();
 }
 

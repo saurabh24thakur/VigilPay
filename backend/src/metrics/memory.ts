@@ -1,11 +1,12 @@
 import type { RiskScore } from "@vigilpay/shared";
-import { RULES } from "@vigilpay/shared";
+import { ALERT_THRESHOLD, RULES } from "@vigilpay/shared";
 
 const latencyLimits = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
 const latencyBuckets = new Array<number>(latencyLimits.length + 1).fill(0);
 const latencies: number[] = [];
 const receivedTimes: number[] = [];
 const scoredTimes: number[] = [];
+const alertTimes: number[] = [];
 const redisDataPathTimes: number[] = [];
 const receivedAt = new Map<string, number>();
 const ruleFires = new Map<string, number>(RULES.map((rule) => [rule.id, 0]));
@@ -53,7 +54,10 @@ export function recordRedisDataPath(durationMs: number) {
 }
 
 export function recordBroadcast(eventId: string, score: RiskScore, latencyMs: number) {
-  if (score.totalScore >= 60) alerts += 1;
+  if (score.totalScore >= ALERT_THRESHOLD) {
+    alerts += 1;
+    alertTimes.push(Date.now());
+  }
   receivedAt.delete(eventId);
   const duration = Math.max(0, latencyMs);
   const bucketIndex = latencyLimits.findIndex((limit) => duration <= limit);
@@ -120,6 +124,7 @@ export function getMetrics() {
   const now = Date.now();
   while (receivedTimes.length && now - receivedTimes[0] > 60_000) receivedTimes.shift();
   while (scoredTimes.length && now - scoredTimes[0] > 60_000) scoredTimes.shift();
+  while (alertTimes.length && now - alertTimes[0] > 60_000) alertTimes.shift();
   const eventsPerSec = receivedTimes.filter((at) => now - at < 1000).length;
   const redisSamples = [...redisDataPathTimes].sort((a, b) => a - b);
   const redisPercentile = (p: number) => redisSamples.length
@@ -130,6 +135,7 @@ export function getMetrics() {
     scored,
     receivedLast60s: receivedTimes.length,
     scoredLast60s: scoredTimes.length,
+    alertsLast60s: alertTimes.length,
     redisDataPath: {
       p50: redisPercentile(0.5),
       p95: redisPercentile(0.95),
