@@ -5,7 +5,7 @@ import { MEMORY_MODE } from "../config.js";
 import { saveBatch, saveScore, saveEvent, saveAlert } from "../db/postgres.js";
 import { loadMemoryContext } from "../db/memory.js";
 import { createRedisContextLoader } from "../db/redis-context.js";
-import { getMetrics, recordConsumed, recordDropped, recordError, recordProduced, getHealthState, ensureReceived, setActiveWorkers } from "../metrics/memory.js";
+import { getMetrics, recordConsumed, recordDropped, recordError, recordProduced, getHealthState, ensureReceived, setActiveWorkers, recordRedisDataPath } from "../metrics/memory.js";
 import { consumeMemoryQueue, enqueueMemory } from "./memory.js";
 import { evaluateTransaction, publishTransaction } from "../scoring/service.js";
 
@@ -16,8 +16,6 @@ const STREAM_BATCH_SIZE = 500;
 const STREAM_GROUP = "vigilpay:workers";
 const STREAM_CONSUMER = process.env.WORKER_CONSUMER_NAME || `worker-${randomUUID()}`;
 const WORKER_CONSUMED = "vigilpay:ops:worker:consumed";
-const WORKER_RECEIVED = "vigilpay:ops:worker:received";
-const WORKER_SCORED = "vigilpay:ops:worker:scored";
 const WORKER_ERRORS = "vigilpay:ops:worker:errors";
 const WORKER_RECENT_ERRORS = "vigilpay:ops:worker:recent-errors";
 const WORKER_HEARTBEAT = "vigilpay:ops:worker:heartbeat";
@@ -49,10 +47,17 @@ async function upstashCommand<T>(...command: Array<string | number>): Promise<T>
 }
 
 const loadRedisContext = createRedisContextLoader(async (script, keys, args) => {
-  if (hasUpstashRest) return upstashCommand("EVAL", script, keys.length, ...keys, ...args);
-  await connectRedis();
-  return getRedisClient().eval(script, { keys, arguments: args });
+  const started = performance.now();
+  try {
+    if (hasUpstashRest) return await upstashCommand("EVAL", script, keys.length, ...keys, ...args);
+    await connectRedis();
+    return await getRedisClient().eval(script, { keys, arguments: args });
+  } finally {
+    recordRedisDataPath(performance.now() - started);
+  }
 }, async (commands) => {
+  const started = performance.now();
+  try {
   if (hasUpstashRest) {
     if (!restUrl || !restToken) throw new Error("Upstash REST credentials are not configured");
     const response = await fetch(`${restUrl.replace(/\/$/, "")}/pipeline`, {
@@ -71,9 +76,12 @@ const loadRedisContext = createRedisContextLoader(async (script, keys, args) => 
   // node-redis batches commands issued in the same event-loop tick while Redis
   // executes the Lua scripts in stream order.
   return Promise.all(commands.map(({ script, keys, args }) => client.eval(script, { keys, arguments: args })));
+  } finally {
+    recordRedisDataPath(performance.now() - started);
+  }
 });
 
-type QueueHealth = { depth: number; consumerLag: number; produced: number; consumed: number; received: number; scored: number; activeWorkers: number; redis: { status: string; latencyMs: number | null }; workerErrors: number; recentErrors: Array<{ ts: string; message: string; stack: string | null }> };
+type QueueHealth = { depth: number; consumerLag: number; produced: number; consumed: number; activeWorkers: number; redis: { status: string; latencyMs: number | null }; workerErrors: number; recentErrors: Array<{ ts: string; message: string; stack: string | null }> };
 
 function parseWorkerErrors(values: string[]) {
   return values.flatMap((value) => {
@@ -117,8 +125,6 @@ export async function getQueueHealth(): Promise<QueueHealth> {
       consumerLag: Math.max(0, local.produced - local.consumed),
       produced: local.produced,
       consumed: local.consumed,
-      received: getMetrics().received,
-      scored: getMetrics().scored,
       activeWorkers: local.activeWorkers,
       redis,
       workerErrors: 0,
@@ -130,18 +136,14 @@ export async function getQueueHealth(): Promise<QueueHealth> {
     if (hasUpstashRest) {
       const redis = await pingRedis();
       if (redis.status !== "connected") throw new Error("Redis ping failed");
-      const [groupInfo, consumedRaw, receivedRaw, scoredRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+      const [groupInfo, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
         upstashCommand<unknown>("XINFO", "GROUPS", STREAM),
         upstashCommand<string | null>("GET", WORKER_CONSUMED),
-        upstashCommand<string | null>("GET", WORKER_RECEIVED),
-        upstashCommand<string | null>("GET", WORKER_SCORED),
         upstashCommand<string | null>("GET", WORKER_HEARTBEAT),
         upstashCommand<string | null>("GET", WORKER_ERRORS),
         upstashCommand<string[]>("LRANGE", WORKER_RECENT_ERRORS, "0", "19"),
       ]);
       const consumed = Number(consumedRaw) || 0;
-      const received = Number(receivedRaw) || 0;
-      const scored = Number(scoredRaw) || 0;
       const depth = redisGroupDepth(groupInfo);
       const produced = consumed + depth;
       return {
@@ -149,8 +151,6 @@ export async function getQueueHealth(): Promise<QueueHealth> {
         consumerLag: depth,
         produced,
         consumed,
-        received,
-        scored,
         activeWorkers: heartbeat === "1" ? 1 : 0,
         redis,
         workerErrors: Number(errorsRaw) || 0,
@@ -163,18 +163,14 @@ export async function getQueueHealth(): Promise<QueueHealth> {
     const started = performance.now();
     await client.ping();
     const redis = { status: "connected", latencyMs: Number((performance.now() - started).toFixed(2)) };
-    const [groups, consumedRaw, receivedRaw, scoredRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+    const [groups, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
       client.sendCommand(["XINFO", "GROUPS", STREAM]),
       client.get(WORKER_CONSUMED),
-      client.get(WORKER_RECEIVED),
-      client.get(WORKER_SCORED),
       client.get(WORKER_HEARTBEAT),
       client.get(WORKER_ERRORS),
       client.lRange(WORKER_RECENT_ERRORS, 0, 19),
     ]);
     const consumed = Number(consumedRaw) || 0;
-    const received = Number(receivedRaw) || 0;
-    const scored = Number(scoredRaw) || 0;
     const depth = redisGroupDepth(groups);
     const produced = consumed + depth;
     return {
@@ -182,8 +178,6 @@ export async function getQueueHealth(): Promise<QueueHealth> {
       consumerLag: depth,
       produced,
       consumed,
-      received,
-      scored,
       activeWorkers: heartbeat === "1" ? 1 : 0,
       redis,
       workerErrors: Number(errorsRaw) || 0,
@@ -197,8 +191,6 @@ export async function getQueueHealth(): Promise<QueueHealth> {
       consumerLag: Math.max(0, local.produced - local.consumed),
       produced: local.produced,
       consumed: local.consumed,
-      received: getMetrics().received,
-      scored: getMetrics().scored,
       activeWorkers: local.activeWorkers,
       redis,
       workerErrors: 1,
@@ -235,17 +227,11 @@ async function markBatchConsumed(ids: string[]) {
   if (hasUpstashRest) {
     const acknowledged = await upstashCommand<number>("XACK", STREAM, STREAM_GROUP, ...ids);
     if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
-    await upstashPipeline([
-      ["INCRBY", WORKER_CONSUMED, ids.length],
-      ["INCRBY", WORKER_SCORED, ids.length],
-    ]);
+    await upstashPipeline([["INCRBY", WORKER_CONSUMED, ids.length]]);
   } else if (redis?.isOpen) {
     const acknowledged = await redis.xAck(STREAM, STREAM_GROUP, ids);
     if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
-    await redis.multi()
-      .incrBy(WORKER_CONSUMED, ids.length)
-      .incrBy(WORKER_SCORED, ids.length)
-      .exec();
+    await redis.incrBy(WORKER_CONSUMED, ids.length);
   }
   for (let index = 0; index < ids.length; index += 1) recordConsumed();
 }
@@ -312,18 +298,12 @@ export async function enqueue(event: unknown) {
       return;
     }
     if (hasUpstashRest) {
-      await upstashPipeline([
-        ["XADD", STREAM, "*", "event", JSON.stringify(event)],
-        ["INCR", WORKER_RECEIVED],
-      ]);
+      await upstashCommand<string>("XADD", STREAM, "*", "event", JSON.stringify(event));
       recordProduced();
       return;
     }
     await connectRedis();
-    await getRedisClient().multi()
-      .xAdd(STREAM, "*", { event: JSON.stringify(event) })
-      .incr(WORKER_RECEIVED)
-      .exec();
+    await getRedisClient().xAdd(STREAM, "*", { event: JSON.stringify(event) });
     recordProduced();
   } catch (error) {
     recordDropped();

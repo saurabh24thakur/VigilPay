@@ -17,6 +17,7 @@ export interface RuleContext {
   txCountInWindow: number;       // velocity
   cardAvgAmount: number;         // amount baseline
   lastKnownGeo?: { lat: number; lng: number };
+  distanceKm?: number;
   isNewDevice: boolean;
   accountAgeDays: number;
 }

@@ -8,7 +8,14 @@ export interface RuleDef {
   describe: (ev: TransactionEvent) => string;
 }
 
-const HIGH_RISK_MCC = new Set(["gift_cards", "crypto", "gambling", "wire_transfer"]);
+export const VELOCITY_WINDOW_MS = 10 * 60 * 1_000;
+export const VELOCITY_THRESHOLD = 5;
+export const AMOUNT_RATIO = 3;
+export const AMOUNT_ABSOLUTE_CAP = 100_000;
+export const GEO_THRESHOLD_KM = 500;
+export const NEW_ACCOUNT_AGE_DAYS = 7;
+export const DEFAULT_CARD_AVERAGE = 5_000;
+export const HIGH_RISK_MCC = new Set(["gift_cards", "crypto", "gambling", "wire_transfer"]);
 
 /** The six deterministic rules from the PRD (section 6). */
 export const RULES: RuleDef[] = [
@@ -16,14 +23,14 @@ export const RULES: RuleDef[] = [
     id: "velocity",
     name: "Velocity",
     weight: 30,
-    evaluate: (_ev, ctx) => ctx.txCountInWindow > 5,
+    evaluate: (_ev, ctx) => ctx.txCountInWindow > VELOCITY_THRESHOLD,
     describe: () => `More than 5 transactions in the sliding window`,
   },
   {
     id: "amount",
     name: "Amount",
     weight: 25,
-    evaluate: (ev, ctx) => ev.amount > ctx.cardAvgAmount * 3 || ev.amount > 100_000,
+    evaluate: (ev, ctx) => ev.amount > ctx.cardAvgAmount * AMOUNT_RATIO || ev.amount > AMOUNT_ABSOLUTE_CAP,
     describe: (ev) => `Amount ${ev.amount} exceeds 3x card average or the 100k cap`,
   },
   {
@@ -33,7 +40,7 @@ export const RULES: RuleDef[] = [
     evaluate: (ev, ctx) => {
       if (!ctx.lastKnownGeo) return false;
       const d = haversine(ev.geo, ctx.lastKnownGeo);
-      return d > 500; // km in a short window
+      return (ctx.distanceKm ?? d) > GEO_THRESHOLD_KM;
     },
     describe: () => `Transaction far from last-known location`,
   },
@@ -41,7 +48,7 @@ export const RULES: RuleDef[] = [
     id: "newDevice",
     name: "New device / account",
     weight: 15,
-    evaluate: (_ev, ctx) => ctx.isNewDevice || ctx.accountAgeDays < 7,
+    evaluate: (_ev, ctx) => ctx.isNewDevice || ctx.accountAgeDays < NEW_ACCOUNT_AGE_DAYS,
     describe: (_ev) => `New device or account younger than 7 days`,
   },
   {

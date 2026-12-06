@@ -39,7 +39,7 @@ npm run sim
 
 The simulator posts synthetic transactions to `/events` using the development API key. It sends concurrent batches, checks HTTP responses, and reports accepted/rejected totals and measured throughput. Configure the target with `TPS`, `BATCH_SIZE`, `API_URL`, and `MAX_EVENTS` (set `MAX_EVENTS` for a bounded run). The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
 
-For the persistent local path, set `MEMORY_MODE=false`, `DATABASE_URL=postgres://vigilpay:vigilpay@localhost:5432/vigilpay`, and `REDIS_URL=redis://localhost:6379`, then run `docker compose up -d postgres redis` and apply `backend/sql/schema.sql`. The stream worker flushes batches of up to 500. When Redis is configured, the API starts a consumer automatically; a separate worker can also join the Redis consumer group.
+For the persistent local path, set `MEMORY_MODE=false`, `DATABASE_URL=postgres://vigilpay:vigilpay@localhost:5432/vigilpay`, and `REDIS_URL=redis://localhost:6379`, then run `docker compose up -d postgres redis` and apply `backend/sql/schema.sql`. The API starts the stream consumer automatically and flushes batches of up to 500. Keep the event counters scoped to that API process so they reconcile with its received-event counts.
 
 For sub-millisecond local service hops, start the bundled Postgres and Redis services with `docker compose up -d postgres redis` from the repository root. The compose network addresses are `postgres:5432` and `redis:6379` for containers; local processes can connect through `localhost:5432` and `localhost:6379`.
 

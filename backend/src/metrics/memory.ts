@@ -5,6 +5,8 @@ const latencyLimits = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as con
 const latencyBuckets = new Array<number>(latencyLimits.length + 1).fill(0);
 const latencies: number[] = [];
 const receivedTimes: number[] = [];
+const scoredTimes: number[] = [];
+const redisDataPathTimes: number[] = [];
 const receivedAt = new Map<string, number>();
 const ruleFires = new Map<string, number>(RULES.map((rule) => [rule.id, 0]));
 let received = 0;
@@ -39,9 +41,15 @@ export function ensureReceived(eventId: string) {
 export function recordScored(score: RiskScore) {
   if (scored >= received) return;
   scored += 1;
+  scoredTimes.push(Date.now());
   for (const ruleId of Object.keys(score.ruleScores)) {
     ruleFires.set(ruleId, (ruleFires.get(ruleId) ?? 0) + 1);
   }
+}
+
+export function recordRedisDataPath(durationMs: number) {
+  redisDataPathTimes.push(Math.max(0, durationMs));
+  if (redisDataPathTimes.length > 10_000) redisDataPathTimes.shift();
 }
 
 export function recordBroadcast(eventId: string, score: RiskScore, latencyMs: number) {
@@ -111,10 +119,23 @@ export function getMetrics() {
   histogram.push({ leMs: "+Inf", count: cumulative });
   const now = Date.now();
   while (receivedTimes.length && now - receivedTimes[0] > 60_000) receivedTimes.shift();
+  while (scoredTimes.length && now - scoredTimes[0] > 60_000) scoredTimes.shift();
   const eventsPerSec = receivedTimes.filter((at) => now - at < 1000).length;
+  const redisSamples = [...redisDataPathTimes].sort((a, b) => a - b);
+  const redisPercentile = (p: number) => redisSamples.length
+    ? Number(redisSamples[Math.max(0, Math.ceil(redisSamples.length * p) - 1)].toFixed(2))
+    : null;
   return {
     received,
     scored,
+    receivedLast60s: receivedTimes.length,
+    scoredLast60s: scoredTimes.length,
+    redisDataPath: {
+      p50: redisPercentile(0.5),
+      p95: redisPercentile(0.95),
+      p99: redisPercentile(0.99),
+      samples: redisSamples.length,
+    },
     backlog,
     p50,
     p95,
