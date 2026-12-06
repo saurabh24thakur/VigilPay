@@ -1,16 +1,23 @@
 import { createClient } from "redis";
-import { computeScore } from "@vigilpay/shared";
+import { randomUUID } from "node:crypto";
 import type { TransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
-import { saveScore, saveEvent, saveAlert } from "../db/postgres.js";
+import { saveBatch, saveScore, saveEvent, saveAlert } from "../db/postgres.js";
 import { loadMemoryContext } from "../db/memory.js";
-import { recordError, getReceivedAt, setQueueDepth } from "../metrics/memory.js";
+import { createRedisContextLoader } from "../db/redis-context.js";
+import { getMetrics, recordConsumed, recordDropped, recordError, recordProduced, getHealthState, getReceivedAt, setActiveWorkers } from "../metrics/memory.js";
 import { consumeMemoryQueue, enqueueMemory } from "./memory.js";
 import { evaluateTransaction, publishTransaction } from "../scoring/service.js";
 
 type RedisClient = ReturnType<typeof createClient>;
 let redis: RedisClient | undefined;
 const STREAM = "vigilpay:events";
+const STREAM_GROUP = "vigilpay:workers";
+const STREAM_CONSUMER = process.env.WORKER_CONSUMER_NAME || `worker-${randomUUID()}`;
+const WORKER_CONSUMED = "vigilpay:ops:worker:consumed";
+const WORKER_ERRORS = "vigilpay:ops:worker:errors";
+const WORKER_RECENT_ERRORS = "vigilpay:ops:worker:recent-errors";
+const WORKER_HEARTBEAT = "vigilpay:ops:worker:heartbeat";
 let redisConnect: Promise<void> | undefined;
 let memoryEventsProcessed = 0;
 
@@ -36,6 +43,199 @@ async function upstashCommand<T>(...command: Array<string | number>): Promise<T>
   return body.result as T;
 }
 
+const loadRedisContext = createRedisContextLoader(async (script, keys, args) => {
+  if (hasUpstashRest) return upstashCommand("EVAL", script, keys.length, ...keys, ...args);
+  await connectRedis();
+  return getRedisClient().eval(script, { keys, arguments: args });
+}, async (commands) => {
+  if (hasUpstashRest) {
+    if (!restUrl || !restToken) throw new Error("Upstash REST credentials are not configured");
+    const response = await fetch(`${restUrl.replace(/\/$/, "")}/pipeline`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${restToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(commands.map(({ script, keys, args }) => ["EVAL", script, String(keys.length), ...keys, ...args])),
+    });
+    const results = await response.json() as Array<{ result?: unknown; error?: string }>;
+    if (!response.ok || !Array.isArray(results)) throw new Error(`Upstash Redis pipeline failed: ${response.statusText}`);
+    const failure = results.find((item) => item.error);
+    if (failure?.error) throw new Error(`Upstash Redis pipeline command failed: ${failure.error}`);
+    return results.map((item) => item.result);
+  }
+  await connectRedis();
+  const client = getRedisClient();
+  // node-redis batches commands issued in the same event-loop tick while Redis
+  // executes the Lua scripts in stream order.
+  return Promise.all(commands.map(({ script, keys, args }) => client.eval(script, { keys, arguments: args })));
+});
+
+type QueueHealth = { depth: number; consumerLag: number; produced: number; consumed: number; activeWorkers: number; redis: { status: string; latencyMs: number | null }; workerErrors: number; recentErrors: Array<{ ts: string; message: string; stack: string | null }> };
+
+function parseWorkerErrors(values: string[]) {
+  return values.flatMap((value) => {
+    try {
+      const error = JSON.parse(value) as { ts?: string; message?: string; stack?: string | null };
+      return error.message ? [{ ts: error.ts ?? new Date().toISOString(), message: error.message, stack: error.stack ?? null }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export async function getQueueHealth(): Promise<QueueHealth> {
+  const local = getHealthState();
+  if (MEMORY_MODE) {
+    const configured = hasUpstashRest || Boolean(process.env.REDIS_URL);
+    let redis = { status: "in-memory", latencyMs: null as number | null };
+    if (configured) redis = await pingRedis();
+    return {
+      depth: getMetrics().backlog,
+      consumerLag: getMetrics().backlog,
+      produced: local.produced,
+      consumed: local.consumed,
+      activeWorkers: local.activeWorkers,
+      redis,
+      workerErrors: 0,
+      recentErrors: [],
+    };
+  }
+
+  try {
+    if (hasUpstashRest) {
+      const redis = await pingRedis();
+      if (redis.status !== "connected") throw new Error("Redis ping failed");
+      const [produced, pendingRaw, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+        upstashCommand<number>("XLEN", STREAM),
+        upstashCommand<unknown>("XPENDING", STREAM, STREAM_GROUP),
+        upstashCommand<string | null>("GET", WORKER_CONSUMED),
+        upstashCommand<string | null>("GET", WORKER_HEARTBEAT),
+        upstashCommand<string | null>("GET", WORKER_ERRORS),
+        upstashCommand<string[]>("LRANGE", WORKER_RECENT_ERRORS, "0", "19"),
+      ]);
+      const consumed = Number(consumedRaw) || 0;
+      const depth = Array.isArray(pendingRaw) ? Number(pendingRaw[0]) || 0 : 0;
+      return {
+        depth,
+        consumerLag: depth,
+        produced,
+        consumed,
+        activeWorkers: heartbeat === "1" ? 1 : 0,
+        redis,
+        workerErrors: Number(errorsRaw) || 0,
+        recentErrors: parseWorkerErrors(recentRaw ?? []),
+      };
+    }
+
+    await connectRedis();
+    const client = getRedisClient();
+    const started = performance.now();
+    await client.ping();
+    const redis = { status: "connected", latencyMs: Number((performance.now() - started).toFixed(2)) };
+    const [produced, pending, consumedRaw, heartbeat, errorsRaw, recentRaw] = await Promise.all([
+      client.xLen(STREAM),
+      client.xPending(STREAM, STREAM_GROUP),
+      client.get(WORKER_CONSUMED),
+      client.get(WORKER_HEARTBEAT),
+      client.get(WORKER_ERRORS),
+      client.lRange(WORKER_RECENT_ERRORS, 0, 19),
+    ]);
+    const consumed = Number(consumedRaw) || 0;
+    const depth = pending.pending;
+    return {
+      depth,
+      consumerLag: depth,
+      produced,
+      consumed,
+      activeWorkers: heartbeat === "1" ? 1 : 0,
+      redis,
+      workerErrors: Number(errorsRaw) || 0,
+      recentErrors: parseWorkerErrors(recentRaw ?? []),
+    };
+  } catch (error) {
+    const redis = await pingRedis();
+    const normalized = error instanceof Error ? error : new Error(String(error));
+    return {
+      depth: 0,
+      consumerLag: 0,
+      produced: local.produced,
+      consumed: local.consumed,
+      activeWorkers: local.activeWorkers,
+      redis,
+      workerErrors: 1,
+      recentErrors: [{ ts: new Date().toISOString(), message: normalized.message, stack: normalized.stack ?? null }],
+    };
+  }
+}
+async function pingRedis() {
+  if (MEMORY_MODE && !hasUpstashRest && !process.env.REDIS_URL) return { status: "in-memory", latencyMs: null as number | null };
+  const started = performance.now();
+  try {
+    if (hasUpstashRest) await upstashCommand<string>("PING");
+    else {
+      await connectRedis();
+      await getRedisClient().ping();
+    }
+    return { status: "connected", latencyMs: Number((performance.now() - started).toFixed(2)) };
+  } catch {
+    return { status: "error", latencyMs: Number((performance.now() - started).toFixed(2)) };
+  }
+}
+
+async function writeWorkerHeartbeat() {
+  try {
+    if (hasUpstashRest) await upstashCommand<string>("SET", WORKER_HEARTBEAT, "1", "EX", "10");
+    else if (redis?.isOpen) await redis.set(WORKER_HEARTBEAT, "1", { EX: 10 });
+  } catch {
+    // A transient heartbeat failure should not interrupt event processing.
+  }
+}
+
+async function markBatchConsumed(ids: string[]) {
+  if (!ids.length) return;
+  if (hasUpstashRest) {
+    const acknowledged = await upstashCommand<number>("XACK", STREAM, STREAM_GROUP, ...ids);
+    if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
+    await upstashPipeline([["INCRBY", WORKER_CONSUMED, ids.length]]);
+  } else if (redis?.isOpen) {
+    const acknowledged = await redis.xAck(STREAM, STREAM_GROUP, ids);
+    if (acknowledged !== ids.length) throw new Error(`Redis acknowledged ${acknowledged} of ${ids.length} stream entries`);
+    await redis.incrBy(WORKER_CONSUMED, ids.length);
+  }
+  for (let index = 0; index < ids.length; index += 1) recordConsumed();
+}
+
+async function upstashPipeline(commands: Array<Array<string | number>>) {
+  if (!restUrl || !restToken) throw new Error("Upstash REST credentials are not configured");
+  const response = await fetch(`${restUrl.replace(/\/$/, "")}/pipeline`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${restToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(commands),
+  });
+  const results = await response.json() as Array<{ result?: unknown; error?: string }>;
+  if (!response.ok || !Array.isArray(results)) throw new Error(`Upstash Redis pipeline failed: ${response.statusText}`);
+  const failure = results.find((item) => item.error);
+  if (failure?.error) throw new Error(`Upstash Redis pipeline command failed: ${failure.error}`);
+  return results.map((item) => item.result);
+}
+
+async function reportWorkerError(error: unknown) {
+  recordError(error);
+  const normalized = error instanceof Error ? error : new Error(String(error));
+  const value = JSON.stringify({ ts: new Date().toISOString(), message: normalized.message, stack: normalized.stack ?? null });
+  try {
+    if (hasUpstashRest) {
+      await upstashCommand<number>("INCR", WORKER_ERRORS);
+      await upstashCommand<number>("LPUSH", WORKER_RECENT_ERRORS, value);
+      await upstashCommand<number>("LTRIM", WORKER_RECENT_ERRORS, "0", "19");
+    } else if (redis?.isOpen) {
+      await redis.incr(WORKER_ERRORS);
+      await redis.lPush(WORKER_RECENT_ERRORS, value);
+      await redis.lTrim(WORKER_RECENT_ERRORS, 0, 19);
+    }
+  } catch {
+    // Keep the worker alive when Redis is also unavailable.
+  }
+}
+
 function getRedisClient() {
   redis ??= createClient({ url: process.env.REDIS_URL || "redis://localhost:6379" });
   return redis;
@@ -53,22 +253,90 @@ async function connectRedis() {
 
 /** Push an event onto the queue (called by the ingestion route). */
 export async function enqueue(event: unknown) {
-  if (MEMORY_MODE) {
-    enqueueMemory(event as TransactionEvent);
-    return;
+  try {
+    if (MEMORY_MODE) {
+      enqueueMemory(event as TransactionEvent);
+      recordProduced();
+      return;
+    }
+    if (hasUpstashRest) {
+      await upstashCommand<string>("XADD", STREAM, "*", "event", JSON.stringify(event));
+      recordProduced();
+      return;
+    }
+    await connectRedis();
+    await getRedisClient().xAdd(STREAM, "*", { event: JSON.stringify(event) });
+    recordProduced();
+  } catch (error) {
+    recordDropped();
+    throw error;
   }
+}
+
+type StreamEntry = { id: string; eventJson: string };
+
+async function ensureStreamGroup() {
+  try {
+    if (hasUpstashRest) await upstashCommand("XGROUP", "CREATE", STREAM, STREAM_GROUP, "0", "MKSTREAM");
+    else await getRedisClient().xGroupCreate(STREAM, STREAM_GROUP, "0", { MKSTREAM: true });
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("BUSYGROUP")) throw error;
+  }
+}
+
+function parseUpstashEntries(response: unknown): StreamEntry[] {
+  if (!Array.isArray(response)) return [];
+  const entries: StreamEntry[] = [];
+  for (const stream of response as Array<[string, Array<[string, string[]]>]>) {
+    for (const [id, fields] of stream[1]) {
+      const eventIndex = fields.indexOf("event");
+      if (eventIndex >= 0 && fields[eventIndex + 1]) entries.push({ id, eventJson: fields[eventIndex + 1] });
+    }
+  }
+  return entries;
+}
+
+async function readStreamBatch(): Promise<StreamEntry[]> {
   if (hasUpstashRest) {
-    await upstashCommand<string>("XADD", STREAM, "*", "event", JSON.stringify(event));
-    return;
+    const result = await upstashCommand<unknown>("XREADGROUP", "GROUP", STREAM_GROUP, STREAM_CONSUMER, "COUNT", "100", "STREAMS", STREAM, ">");
+    return parseUpstashEntries(result);
   }
-  await connectRedis();
-  await getRedisClient().xAdd(STREAM, "*", { event: JSON.stringify(event) });
+  const result = await getRedisClient().xReadGroup(STREAM_GROUP, STREAM_CONSUMER, [{ key: STREAM, id: ">" }], { COUNT: 100, BLOCK: 1000 });
+  return (result ?? []).flatMap((stream) => stream.messages.flatMap((message) => {
+    const eventJson = message.message.event;
+    return typeof eventJson === "string" ? [{ id: message.id, eventJson }] : [];
+  }));
+}
+
+async function claimAbandonedBatch(): Promise<StreamEntry[]> {
+  const result = hasUpstashRest
+    ? await upstashCommand<unknown>("XAUTOCLAIM", STREAM, STREAM_GROUP, STREAM_CONSUMER, "30000", "0-0", "COUNT", "100")
+    : await getRedisClient().sendCommand(["XAUTOCLAIM", STREAM, STREAM_GROUP, STREAM_CONSUMER, "30000", "0-0", "COUNT", "100"]);
+  if (!Array.isArray(result) || !Array.isArray(result[1])) return [];
+  return parseUpstashEntries([[STREAM, result[1] as Array<[string, string[]]>]]);
+}
+
+async function processStreamBatch(entries: StreamEntry[]) {
+  if (!entries.length) return;
+  const events = entries.map(({ eventJson }) => JSON.parse(eventJson) as TransactionEvent);
+  const contexts = await loadRedisContext.batch(events);
+  const batch = events.map((event, index) => ({
+    id: entries[index].id,
+    event,
+    result: evaluateTransaction(event, contexts[index]),
+    receivedAt: getReceivedAt(event.id),
+  }));
+  await saveBatch(batch.map((item) => item.event), batch.map((item) => item.result.riskScore));
+  // Acknowledge exactly this committed batch so failures remain pending for retry.
+  await markBatchConsumed(batch.map((item) => item.id));
+  for (const item of batch) publishTransaction(item.result, item.receivedAt);
 }
 
 /** Consume the stream, score each event, persist, and emit alerts. */
 export async function runConsumer() {
   if (MEMORY_MODE) {
     console.log("VigilPay in-memory worker started");
+    setActiveWorkers(1);
     await consumeMemoryQueue(async (event) => {
       try {
         const receivedAt = getReceivedAt(event.id);
@@ -77,12 +345,13 @@ export async function runConsumer() {
         await saveScore(result.riskScore);
         if (result.riskScore.totalScore >= 60) await saveAlert(result.riskScore);
         publishTransaction(result, receivedAt);
+        recordConsumed();
         memoryEventsProcessed += 1;
         if (memoryEventsProcessed === 1 || memoryEventsProcessed % 1000 === 0) {
           console.log(`[memory-worker] processed=${memoryEventsProcessed} latestScore=${result.riskScore.totalScore}`);
         }
       } catch (error) {
-        recordError();
+        recordError(error);
         console.error("In-memory worker failed to process event:", error);
       }
     });
@@ -91,35 +360,25 @@ export async function runConsumer() {
 
   if (hasUpstashRest) {
     console.log("VigilPay Upstash REST Streams worker started");
-    let lastId = "0-0";
+    await ensureStreamGroup();
+    let lastClaimAt = 0;
+    void writeWorkerHeartbeat();
+    setInterval(() => void writeWorkerHeartbeat(), 2_000).unref();
     for (;;) {
       try {
-        // REST supports XREAD but not its blocking form, so poll briefly when idle.
-        const entries = await upstashCommand<Array<[string, Array<[string, string[]]>]> | null>(
-          "XREAD", "COUNT", "100", "STREAMS", STREAM, lastId,
-        );
-        if (!entries?.length) {
+        let entries: StreamEntry[] = [];
+        if (Date.now() - lastClaimAt >= 15_000) {
+          lastClaimAt = Date.now();
+          entries = await claimAbandonedBatch();
+        }
+        if (!entries.length) entries = await readStreamBatch();
+        if (!entries.length) {
           await new Promise((resolve) => setTimeout(resolve, 150));
           continue;
         }
-        for (const [, messages] of entries) {
-          for (const [id, fields] of messages) {
-            const eventJson = fields[fields.indexOf("event") + 1];
-            if (!eventJson) {
-              lastId = id;
-              continue;
-            }
-            const event = JSON.parse(eventJson) as TransactionEvent;
-            await saveEvent(event);
-            const score = computeScore(event, await loadContext(event));
-            await saveScore(score);
-            if (score.totalScore >= 60) await saveAlert(score);
-            // Advance only after persistence succeeds, so transient DB errors retry this entry.
-            lastId = id;
-          }
-        }
+        await processStreamBatch(entries);
       } catch (error) {
-        recordError();
+        await reportWorkerError(error);
         console.error("Upstash Streams worker failed; retrying:", error);
         await new Promise((resolve) => setTimeout(resolve, 1_000));
       }
@@ -129,26 +388,24 @@ export async function runConsumer() {
   await connectRedis();
   const client = getRedisClient();
   console.log("VigilPay Redis worker started");
-  let lastId = "0-0";
+  await ensureStreamGroup();
+  let lastClaimAt = 0;
+  void writeWorkerHeartbeat();
+  setInterval(() => void writeWorkerHeartbeat(), 2_000).unref();
   for (;;) {
-    const entries = await client.xRead([{ key: STREAM, id: lastId }], { COUNT: 100, BLOCK: 1000 });
-    if (!entries) continue;
-    for (const stream of entries) {
-      for (const entry of stream.messages) {
-        const ev = JSON.parse(entry.message.event as string);
-        await saveEvent(ev);
-        const score = computeScore(ev, await loadContext(ev));
-        await saveScore(score);
-        if (score.totalScore >= 60) await saveAlert(score);
-        lastId = entry.id;
+    try {
+      let entries: StreamEntry[] = [];
+      if (Date.now() - lastClaimAt >= 15_000) {
+        lastClaimAt = Date.now();
+        entries = await claimAbandonedBatch();
       }
+      if (!entries.length) entries = await readStreamBatch();
+      if (!entries.length) continue;
+      await processStreamBatch(entries);
+    } catch (error) {
+      await reportWorkerError(error);
+      console.error("Redis Streams worker failed; retrying:", error);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
   }
-}
-
-async function loadContext(ev: any) {
-  // TODO: read velocity counter, card average, last geo from Redis/Postgres.
-  return {
-    txCountInWindow: 0, cardAvgAmount: 5_000, isNewDevice: false, accountAgeDays: 90,
-  };
 }

@@ -1,8 +1,16 @@
 import type { TransactionEvent } from "@vigilpay/shared";
 import { randomUUID } from "node:crypto";
 
-const MERCHANTS = ["Amazon", "Flipkart", "Swiggy", "Uber", "Myntra", "CryptoX", "GiftCardStore", "CasinoBet"];
-const CATEGORIES = ["retail", "food", "travel", "crypto", "gift_cards", "gambling"];
+const MERCHANTS = [
+  { name: "Amazon", category: "retail" },
+  { name: "Flipkart", category: "retail" },
+  { name: "Swiggy", category: "food" },
+  { name: "Uber", category: "travel" },
+  { name: "Myntra", category: "retail" },
+  { name: "CryptoX", category: "crypto" },
+  { name: "GiftCardStore", category: "gift_cards" },
+  { name: "CasinoBet", category: "gambling" },
+];
 const DEFAULT_ANOMALY_RATE = 0.075;
 const configuredRate = Number(process.env.TARGET_ANOMALY_RATE ?? DEFAULT_ANOMALY_RATE);
 export const TARGET_ANOMALY_RATE = Number.isFinite(configuredRate) ? Math.min(0.25, Math.max(0, configuredRate)) : DEFAULT_ANOMALY_RATE;
@@ -34,7 +42,7 @@ const cards: CardProfile[] = Array.from({ length: 500 }, (_, index) => ({
 export function generateEvent(): TransactionEvent {
   const profile = cards[Math.floor(Math.random() * cards.length)];
   const injectAnomaly = profile.initialized && Math.random() < TARGET_ANOMALY_RATE;
-  const merchantCategory = CATEGORIES[Math.floor(Math.random() * CATEGORIES.length)];
+  const merchant = MERCHANTS[Math.floor(Math.random() * MERCHANTS.length)]!;
   const amount = injectAnomaly
     ? Math.max(1_000, profile.averageAmount * 5)
     : profile.averageAmount * (0.75 + Math.random() * 0.5);
@@ -49,8 +57,8 @@ export function generateEvent(): TransactionEvent {
     cardId: profile.cardId,
     amount: Math.round(amount * 100) / 100,
     currency: "INR",
-    merchant: MERCHANTS[Math.floor(Math.random() * MERCHANTS.length)],
-    merchantCategory,
+    merchant: merchant.name,
+    merchantCategory: merchant.category,
     geo: { ...geo },
     deviceId,
   };

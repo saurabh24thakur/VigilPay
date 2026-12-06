@@ -37,9 +37,11 @@ cd backend
 npm run sim
 ```
 
-The simulator posts synthetic transactions to `/events` using the development API key. The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
+The simulator posts synthetic transactions to `/events` using the development API key. It sends concurrent batches, checks HTTP responses, and reports accepted/rejected totals and measured throughput. Configure the target with `TPS`, `BATCH_SIZE`, `API_URL`, and `MAX_EVENTS` (set `MAX_EVENTS` for a bounded run). The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
 
-For the persistent path, set `MEMORY_MODE=false`, configure `DATABASE_URL`, apply `backend/sql/schema.sql`, build the backend, and run `npm run worker` in a separate backend terminal. Redis can use either connection method:
+For the persistent path, set `MEMORY_MODE=false`, configure `DATABASE_URL` and one Redis connection, then apply `backend/sql/schema.sql`. When Redis is configured, the API starts the stream consumer automatically. You can also run `npm run worker` from `backend` as a separate consumer; Redis consumer groups distribute batches between consumers.
+
+For sub-millisecond local service hops, start the bundled Postgres and Redis services with `docker compose up -d postgres redis` from the repository root. The compose network addresses are `postgres:5432` and `redis:6379` for containers; local processes can connect through `localhost:5432` and `localhost:6379`.
 
 - Upstash REST: set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the database's **REST** tab in the Upstash console. The worker polls Redis Streams over HTTPS because REST does not support blocking `XREAD`.
 - Native Redis protocol: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.

@@ -23,7 +23,7 @@ services:
 
   worker:
     build: ./backend
-    command: ["node", "dist/queue/consumer.js"]
+    command: ["node", "dist/worker.js"]
     depends_on: [postgres, redis]
     environment:
       DATABASE_URL: postgres://vigilpay:vigilpay@postgres:5432/vigilpay

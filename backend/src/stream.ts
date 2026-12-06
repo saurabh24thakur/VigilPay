@@ -13,3 +13,7 @@ export function broadcast(payload: unknown) {
     if (client.readyState === 1) client.send(message);
   }
 }
+
+export function getWsClientCount() {
+  return streamServer?.clients.size ?? 0;
+}

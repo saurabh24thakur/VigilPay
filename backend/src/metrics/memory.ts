@@ -12,6 +12,14 @@ let scored = 0;
 let alerts = 0;
 let errors = 0;
 let backlog = 0;
+let dropped = 0;
+let validationRejected = 0;
+let produced = 0;
+let consumed = 0;
+let activeWorkers = 0;
+
+export type RecentError = { ts: string; message: string; stack: string | null };
+const recentErrors: RecentError[] = [];
 
 export function markReceived(eventId: string, at = performance.now()) {
   received += 1;
@@ -46,8 +54,37 @@ export function recordBroadcast(eventId: string, score: RiskScore, latencyMs: nu
   }
 }
 
-export function recordError() {
+export function recordError(error?: unknown) {
   errors += 1;
+  if (error !== undefined) {
+    const normalized = error instanceof Error ? error : new Error(String(error));
+    recentErrors.unshift({ ts: new Date().toISOString(), message: normalized.message, stack: normalized.stack ?? null });
+    if (recentErrors.length > 20) recentErrors.length = 20;
+  }
+}
+
+export function recordDropped() {
+  dropped += 1;
+}
+
+export function recordValidationRejected() {
+  validationRejected += 1;
+}
+
+export function recordProduced() {
+  produced += 1;
+}
+
+export function recordConsumed() {
+  consumed += 1;
+}
+
+export function setActiveWorkers(count: number) {
+  activeWorkers = Math.max(0, count);
+}
+
+export function getHealthState() {
+  return { dropped, validationRejected, produced, consumed, activeWorkers, recentErrors: [...recentErrors] };
 }
 
 export function setQueueDepth(depth: number) {
@@ -82,6 +119,10 @@ export function getMetrics() {
     perRuleFireRates: Object.fromEntries([...ruleFires].map(([rule, count]) => [rule, scored ? Number((count / scored).toFixed(4)) : 0])),
     latencyBuckets: histogram,
     errors,
+    dropped,
+    validationRejected,
+    produced,
+    consumed,
     totalEvents: received,
     anomaliesFlagged: alerts,
     p99Latency: p99,

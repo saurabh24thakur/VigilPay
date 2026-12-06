@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { TransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
-import { markReceived, recordError } from "../metrics/memory.js";
+import { markReceived, recordError, recordValidationRejected } from "../metrics/memory.js";
 import { enqueue, REDIS_QUEUE_CONFIGURED } from "../queue/consumer.js";
 import { getMetrics, getRecentEvents, scoreTransaction } from "../scoring/service.js";
 
@@ -20,7 +20,7 @@ eventsRouter.get("/metrics", (_req, res) => res.json(getMetrics()));
 /** POST /events scores and broadcasts a synthetic transaction event. */
 eventsRouter.post("/", async (req, res) => {
   if (req.headers["x-api-key"] !== API_KEY) {
-    recordError();
+    recordError(new Error("Invalid API key on event ingestion"));
     return res.status(401).json({ error: "invalid api key" });
   }
   const input = req.body as Record<string, unknown> | undefined;
@@ -35,7 +35,8 @@ eventsRouter.post("/", async (req, res) => {
     !geo || typeof geo.lat !== "number" || typeof geo.lng !== "number" ||
     !Number.isFinite(geo.lat) || !Number.isFinite(geo.lng)
   ) {
-    recordError();
+    recordValidationRejected();
+    recordError(new Error("Rejected invalid transaction event payload"));
     return res.status(400).json({ error: "invalid event payload" });
   }
   const event: TransactionEvent = {
@@ -50,12 +51,12 @@ eventsRouter.post("/", async (req, res) => {
     deviceId: input.deviceId as string,
   };
   const receivedAt = markReceived(event.id);
-  if (MEMORY_MODE) {
+  if (MEMORY_MODE || REDIS_QUEUE_CONFIGURED) {
     try {
       await enqueue(event);
       return res.status(202).json({ accepted: true, id: event.id, queued: true });
     } catch (error) {
-      recordError();
+      recordError(error);
       console.error("Could not enqueue in-memory event:", error);
       return res.status(500).json({ error: "could not enqueue event" });
     }
@@ -67,7 +68,7 @@ eventsRouter.post("/", async (req, res) => {
     }
     return res.status(202).json({ accepted: true, id: event.id, score: scored.score });
   } catch (error) {
-    recordError();
+    recordError(error);
     console.error("Could not score event:", error);
     return res.status(500).json({ error: "could not score event" });
   }

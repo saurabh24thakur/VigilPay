@@ -5,6 +5,17 @@ import { saveMemoryAlert, saveMemoryEvent, saveMemoryScore } from "./memory.js";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL || "postgres://vigilpay:vigilpay@localhost:5432/vigilpay" });
 
+export async function pingPostgres() {
+  if (MEMORY_MODE && !process.env.DATABASE_URL) return { status: "in-memory", latencyMs: null as number | null };
+  const started = performance.now();
+  try {
+    await pool.query("SELECT 1");
+    return { status: "connected", latencyMs: Number((performance.now() - started).toFixed(2)) };
+  } catch {
+    return { status: "error", latencyMs: Number((performance.now() - started).toFixed(2)) };
+  }
+}
+
 export async function saveEvent(ev: TransactionEvent) {
   if (MEMORY_MODE) {
     saveMemoryEvent(ev);
@@ -36,4 +47,46 @@ export async function saveAlert(score: RiskScore) {
     `INSERT INTO alert (id, event_id, score, reasons) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING`,
     [`alert-${score.eventId}`, score.eventId, score.totalScore, JSON.stringify(score.reasons)],
   );
+}
+
+/** Persist a scored stream batch in one database transaction. */
+export async function saveBatch(events: TransactionEvent[], scores: RiskScore[]) {
+  if (events.length !== scores.length) throw new Error("Event and score batch sizes differ");
+  if (MEMORY_MODE) {
+    for (let i = 0; i < events.length; i += 1) {
+      saveMemoryEvent(events[i]);
+      saveMemoryScore(scores[i]);
+      if (scores[i].totalScore >= 60) saveMemoryAlert(scores[i]);
+    }
+    return;
+  }
+  if (events.length === 0) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await insertRows(client, "transaction_event", ["id", "ts", "card_id", "amount", "currency", "merchant", "merchant_category", "geo", "device_id"], events.map((ev) => [ev.id, ev.ts, ev.cardId, ev.amount, ev.currency, ev.merchant, ev.merchantCategory, JSON.stringify(ev.geo), ev.deviceId]), "id");
+    await insertRows(client, "risk_score", ["event_id", "rule_scores", "total_score", "decision"], scores.map((score) => [score.eventId, JSON.stringify(score.ruleScores), score.totalScore, score.decision]), "event_id");
+    const alerts = scores.filter((score) => score.totalScore >= 60);
+    await insertRows(client, "alert", ["id", "event_id", "score", "reasons"], alerts.map((score) => [`alert-${score.eventId}`, score.eventId, score.totalScore, JSON.stringify(score.reasons)]), "id");
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function insertRows(client: import("pg").PoolClient, table: string, columns: string[], rows: unknown[][], conflictKey: string) {
+  if (rows.length === 0) return;
+  const values: unknown[] = [];
+  const tuples = rows.map((row, rowIndex) => {
+    const placeholders = row.map((value, columnIndex) => {
+      values.push(value);
+      return `$${rowIndex * columns.length + columnIndex + 1}`;
+    });
+    return `(${placeholders.join(",")})`;
+  });
+  await client.query(`INSERT INTO ${table} (${columns.join(",")}) VALUES ${tuples.join(",")} ON CONFLICT (${conflictKey}) DO NOTHING`, values);
 }
