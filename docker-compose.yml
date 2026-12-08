@@ -29,5 +29,68 @@ services:
       timeout: 3s
       retries: 10
 
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - path: .env.compose
+        required: false
+      - path: ./backend/.env
+        required: false
+    environment:
+      PORT: "8080"
+      MEMORY_MODE: "false"
+      RUN_QUEUE_WORKER: "false"
+      WORKER_GROUP: vigilpay-workers
+      DATABASE_URL: postgres://${POSTGRES_USER:-vigilpay}:${POSTGRES_PASSWORD:-vigilpay}@postgres:5432/${POSTGRES_DB:-vigilpay}
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["node", "dist/queue/consumer.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - path: .env.compose
+        required: false
+      - path: ./backend/.env
+        required: false
+    environment:
+      MEMORY_MODE: "false"
+      WORKER_GROUP: vigilpay-workers
+      DATABASE_URL: postgres://${POSTGRES_USER:-vigilpay}:${POSTGRES_PASSWORD:-vigilpay}@postgres:5432/${POSTGRES_DB:-vigilpay}
+      REDIS_URL: redis://redis:6379
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+    ports:
+      - "3000:3000"
+
 volumes:
   pgdata:

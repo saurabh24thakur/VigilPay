@@ -7,7 +7,13 @@ COPY shared/package.json ./shared/package.json
 COPY backend/package.json ./backend/package.json
 COPY frontend/package.json ./frontend/package.json
 
+<<<<<<< Updated upstream
 RUN npm ci --workspace=frontend --include-workspace-root
+=======
+RUN npm ci --workspace=frontend --include-workspace-root \
+ && npm install --no-save @typescript/typescript-linux-x64@7.0.2 lightningcss-linux-x64-musl@1.32.0 @tailwindcss/oxide-linux-x64-musl@4.3.3 \
+ && (npm install-scripts approve esbuild lightningcss @tailwindcss/oxide 2>/dev/null || true)
+>>>>>>> Stashed changes
 
 COPY frontend ./frontend
 

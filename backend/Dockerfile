@@ -22,7 +22,8 @@ COPY shared/package.json ./shared/package.json
 COPY backend/package.json ./backend/package.json
 COPY frontend/package.json ./frontend/package.json
 
-RUN npm ci --omit=dev --workspace=shared --workspace=backend --include-workspace-root
+RUN npm ci --omit=dev --workspace=shared --workspace=backend --include-workspace-root \
+ && mkdir -p /app/shared/node_modules /app/backend/node_modules
 
 FROM node:22-alpine AS runtime
 WORKDIR /app/backend
@@ -32,7 +33,9 @@ ENV NODE_ENV=production
 COPY --from=prod-deps --chown=node:node /app/package.json /app/package.json
 COPY --from=prod-deps --chown=node:node /app/node_modules /app/node_modules
 COPY --from=prod-deps --chown=node:node /app/shared/package.json /app/shared/package.json
+COPY --from=prod-deps --chown=node:node /app/shared/node_modules /app/shared/node_modules
 COPY --from=prod-deps --chown=node:node /app/backend/package.json /app/backend/package.json
+COPY --from=prod-deps --chown=node:node /app/backend/node_modules /app/backend/node_modules
 COPY --from=builder --chown=node:node /app/shared/dist /app/shared/dist
 COPY --from=builder --chown=node:node /app/backend/dist /app/backend/dist
 
