@@ -9,7 +9,7 @@ export const MOCK_MODE = process.env.NEXT_PUBLIC_MOCK_MODE === "true";
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080").replace(/\/$/, "");
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || API_URL.replace(/^http/, "ws") + "/stream";
 const MAX_ALERTS = 160;
-const ALERT_THRESHOLD = 75;
+const ALERT_THRESHOLD = 80;
 
 export type LiveMetrics = {
   totalEvents: number;
@@ -101,11 +101,16 @@ export function useAlerts() {
 
   useEffect(() => {
     if (MOCK_MODE) {
-      setAlerts(createMockBatch(18));
-      setMetrics({ totalEvents: 12_846, anomaliesFlagged: 284, p99Latency: 84, eventsPerSec: 1_240 });
-      setConnection("connected");
+      const initTimer = window.setTimeout(() => {
+        setAlerts(createMockBatch(18));
+        setMetrics({ totalEvents: 12_846, anomaliesFlagged: 284, p99Latency: 84, eventsPerSec: 1_240 });
+        setConnection("connected");
+      }, 0);
       const timer = window.setInterval(() => append(createMockAlert()), 1800);
-      return () => window.clearInterval(timer);
+      return () => {
+        window.clearTimeout(initTimer);
+        window.clearInterval(timer);
+      };
     }
 
     let socket: WebSocket | null = null;

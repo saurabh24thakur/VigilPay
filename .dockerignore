@@ -1,0 +1,17 @@
+node_modules
+**/node_modules
+.git
+.gitignore
+**/.next
+**/dist
+**/*.tsbuildinfo
+.env
+.env.*
+**/.env
+**/.env.*
+!backend/.env.example
+!frontend/.env.local.example
+*.log
+backend/package-lock.json
+frontend/package-lock.json
+

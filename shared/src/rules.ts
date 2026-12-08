@@ -8,11 +8,11 @@ export interface RuleDef {
   describe: (ev: TransactionEvent) => string;
 }
 
-export const VELOCITY_WINDOW_MS = 10 * 60 * 1_000;
-export const VELOCITY_THRESHOLD = 5;
-export const AMOUNT_RATIO = 3;
+export const VELOCITY_WINDOW_MS = 60 * 1_000;
+export const VELOCITY_THRESHOLD = 8;
+export const AMOUNT_RATIO = 4;
 export const AMOUNT_ABSOLUTE_CAP = 100_000;
-export const GEO_THRESHOLD_KM = 500;
+export const GEO_THRESHOLD_KM = 800;
 export const NEW_ACCOUNT_AGE_DAYS = 7;
 export const DEFAULT_CARD_AVERAGE = 5_000;
 export const HIGH_RISK_MCC = new Set(["gift_cards", "crypto", "gambling", "wire_transfer"]);
@@ -24,19 +24,19 @@ export const RULES: RuleDef[] = [
     name: "Velocity",
     weight: 30,
     evaluate: (_ev, ctx) => ctx.txCountInWindow > VELOCITY_THRESHOLD,
-    describe: () => `More than 5 transactions in the sliding window`,
+    describe: () => `More than ${VELOCITY_THRESHOLD} transactions in the 1-minute window`,
   },
   {
     id: "amount",
     name: "Amount",
     weight: 25,
     evaluate: (ev, ctx) => ev.amount > ctx.cardAvgAmount * AMOUNT_RATIO || ev.amount > AMOUNT_ABSOLUTE_CAP,
-    describe: (ev) => `Amount ${ev.amount} exceeds 3x card average or the 100k cap`,
+    describe: (ev) => `Amount ${ev.amount} exceeds ${AMOUNT_RATIO}x card average or the 100k cap`,
   },
   {
     id: "geo",
     name: "Geo mismatch",
-    weight: 20,
+    weight: 25,
     evaluate: (ev, ctx) => {
       if (!ctx.lastKnownGeo) return false;
       const d = haversine(ev.geo, ctx.lastKnownGeo);
@@ -65,7 +65,7 @@ export const RULES: RuleDef[] = [
   {
     id: "merchantCategory",
     name: "Merchant category",
-    weight: 10,
+    weight: 15,
     evaluate: (ev) => HIGH_RISK_MCC.has(ev.merchantCategory),
     describe: (ev) => `High-risk merchant category: ${ev.merchantCategory}`,
   },

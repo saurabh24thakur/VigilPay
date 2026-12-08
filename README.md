@@ -48,3 +48,24 @@ For sub-millisecond local service hops, start the bundled Postgres and Redis ser
 - Native remote Redis: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.
 
 Keep the standard REST token and database URL in `backend/.env`; do not put them in frontend environment files or commit them. The standalone worker command is `npm -w backend run worker` from the repository root (or `npm run worker` from `backend`).
+
+## Containers & Kubernetes
+
+Build both images from the repository root so workspace dependencies (`@vigilpay/shared`) are included:
+
+```bash
+docker build -f backend/Dockerfile -t vigilpay/backend:latest .
+docker build -f frontend/Dockerfile -t vigilpay/frontend:latest .
+```
+
+The backend image runs the API by default (`node dist/index.js`), and the Kubernetes worker Deployment (`k8s/deployment-worker.yaml`) overrides the command to `["node", "dist/queue/consumer.js"]`. Worker scaling is managed by KEDA (`k8s/scaledobject.yaml` + `k8s/triggerauthentication.yaml`) based on Redis Stream lag.
+
+## Inspecting the Dead-Letter Queue (DLQ)
+
+Failed (after 3 retries) or schema-invalid poison events are written to `vigilpay:events:dlq`. Inspect them via:
+
+```bash
+curl http://localhost:8080/admin/dlq?limit=50
+# or directly in Redis:
+redis-cli XRANGE vigilpay:events:dlq - + COUNT 50
+```

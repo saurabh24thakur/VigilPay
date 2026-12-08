@@ -2,12 +2,76 @@ import type { RiskScore } from "@vigilpay/shared";
 import { ALERT_THRESHOLD, RULES } from "@vigilpay/shared";
 
 const latencyLimits = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
+const MAX_SAMPLES = 10_000;
+const MAX_TRACKED_RECEIVED = 50_000;
+const WINDOW_BUCKET_MS = 100;
+const WINDOW_BUCKETS = 600; // 600 * 100ms = 60s
+
+class RingSamples {
+  private readonly buffer: Float64Array;
+  private head = 0;
+  private count = 0;
+
+  constructor(private readonly capacity: number) {
+    this.buffer = new Float64Array(capacity);
+  }
+
+  push(value: number): number | undefined {
+    const evicted = this.count === this.capacity ? this.buffer[this.head] : undefined;
+    this.buffer[this.head] = value;
+    this.head = (this.head + 1) % this.capacity;
+    if (this.count < this.capacity) this.count += 1;
+    return evicted;
+  }
+
+  sorted(): number[] {
+    if (this.count === 0) return [];
+    const copy = Array.from(this.buffer.subarray(0, this.count));
+    copy.sort((a, b) => a - b);
+    return copy;
+  }
+
+  get size() {
+    return this.count;
+  }
+}
+
+class RollingWindowCounter {
+  private readonly slots = new Int32Array(WINDOW_BUCKETS);
+  private readonly stamps = new Float64Array(WINDOW_BUCKETS);
+
+  record(nowMs = Date.now()) {
+    const slotStamp = Math.floor(nowMs / WINDOW_BUCKET_MS);
+    const index = slotStamp % WINDOW_BUCKETS;
+    if (this.stamps[index] !== slotStamp) {
+      this.stamps[index] = slotStamp;
+      this.slots[index] = 1;
+    } else {
+      this.slots[index] += 1;
+    }
+  }
+
+  sumWithin(windowMs: number, nowMs = Date.now()) {
+    const currentStamp = Math.floor(nowMs / WINDOW_BUCKET_MS);
+    const bucketSpan = Math.max(1, Math.floor(windowMs / WINDOW_BUCKET_MS));
+    const minStamp = currentStamp - bucketSpan + 1;
+    let total = 0;
+    for (let index = 0; index < WINDOW_BUCKETS; index += 1) {
+      const stamp = this.stamps[index];
+      if (stamp >= minStamp && stamp <= currentStamp) {
+        total += this.slots[index];
+      }
+    }
+    return total;
+  }
+}
+
 const latencyBuckets = new Array<number>(latencyLimits.length + 1).fill(0);
-const latencies: number[] = [];
-const receivedTimes: number[] = [];
-const scoredTimes: number[] = [];
-const alertTimes: number[] = [];
-const redisDataPathTimes: number[] = [];
+const latencies = new RingSamples(MAX_SAMPLES);
+const redisDataPathTimes = new RingSamples(MAX_SAMPLES);
+const receivedWindow = new RollingWindowCounter();
+const scoredWindow = new RollingWindowCounter();
+const alertWindow = new RollingWindowCounter();
 const receivedAt = new Map<string, number>();
 const ruleFires = new Map<string, number>(RULES.map((rule) => [rule.id, 0]));
 let received = 0;
@@ -24,15 +88,24 @@ let activeWorkers = 0;
 export type RecentError = { ts: string; message: string; stack: string | null };
 const recentErrors: RecentError[] = [];
 
+function bucketIndexFor(duration: number) {
+  const index = latencyLimits.findIndex((limit) => duration <= limit);
+  return index === -1 ? latencyBuckets.length - 1 : index;
+}
+
 export function markReceived(eventId: string, at = performance.now()) {
   received += 1;
+  if (receivedAt.size >= MAX_TRACKED_RECEIVED) {
+    const oldestKey = receivedAt.keys().next().value;
+    if (oldestKey !== undefined) receivedAt.delete(oldestKey);
+  }
   receivedAt.set(eventId, at);
-  receivedTimes.push(Date.now());
+  receivedWindow.record();
   return at;
 }
 
 export function getReceivedAt(eventId: string) {
-  return receivedAt.get(eventId) ?? Date.now();
+  return receivedAt.get(eventId) ?? performance.now();
 }
 
 export function ensureReceived(eventId: string) {
@@ -42,7 +115,7 @@ export function ensureReceived(eventId: string) {
 export function recordScored(score: RiskScore) {
   if (scored >= received) return;
   scored += 1;
-  scoredTimes.push(Date.now());
+  scoredWindow.record();
   for (const ruleId of Object.keys(score.ruleScores)) {
     ruleFires.set(ruleId, (ruleFires.get(ruleId) ?? 0) + 1);
   }
@@ -50,24 +123,19 @@ export function recordScored(score: RiskScore) {
 
 export function recordRedisDataPath(durationMs: number) {
   redisDataPathTimes.push(Math.max(0, durationMs));
-  if (redisDataPathTimes.length > 10_000) redisDataPathTimes.shift();
 }
 
 export function recordBroadcast(eventId: string, score: RiskScore, latencyMs: number) {
   if (score.totalScore >= ALERT_THRESHOLD) {
     alerts += 1;
-    alertTimes.push(Date.now());
+    alertWindow.record();
   }
   receivedAt.delete(eventId);
   const duration = Math.max(0, latencyMs);
-  const bucketIndex = latencyLimits.findIndex((limit) => duration <= limit);
-  const index = bucketIndex === -1 ? latencyBuckets.length - 1 : bucketIndex;
-  latencyBuckets[index] += 1;
-  latencies.push(duration);
-  if (latencies.length > 10_000) {
-    const oldest = latencies.shift()!;
-    const oldestIndex = latencyLimits.findIndex((limit) => oldest <= limit);
-    latencyBuckets[oldestIndex === -1 ? latencyBuckets.length - 1 : oldestIndex] -= 1;
+  latencyBuckets[bucketIndexFor(duration)] += 1;
+  const evicted = latencies.push(duration);
+  if (evicted !== undefined) {
+    latencyBuckets[bucketIndexFor(evicted)] -= 1;
   }
 }
 
@@ -109,7 +177,7 @@ export function setQueueDepth(depth: number) {
 }
 
 export function getMetrics() {
-  const sorted = [...latencies].sort((a, b) => a - b);
+  const sorted = latencies.sorted();
   const percentile = (p: number) => sorted.length ? Number(sorted[Math.max(0, Math.ceil(sorted.length * p) - 1)].toFixed(2)) : 0;
   const p50 = percentile(0.5);
   const p95 = percentile(0.95);
@@ -122,20 +190,20 @@ export function getMetrics() {
   cumulative += latencyBuckets[latencyBuckets.length - 1];
   histogram.push({ leMs: "+Inf", count: cumulative });
   const now = Date.now();
-  while (receivedTimes.length && now - receivedTimes[0] > 60_000) receivedTimes.shift();
-  while (scoredTimes.length && now - scoredTimes[0] > 60_000) scoredTimes.shift();
-  while (alertTimes.length && now - alertTimes[0] > 60_000) alertTimes.shift();
-  const eventsPerSec = receivedTimes.filter((at) => now - at < 1000).length;
-  const redisSamples = [...redisDataPathTimes].sort((a, b) => a - b);
+  const receivedLast60s = receivedWindow.sumWithin(60_000, now);
+  const scoredLast60s = scoredWindow.sumWithin(60_000, now);
+  const alertsLast60s = alertWindow.sumWithin(60_000, now);
+  const eventsPerSec = receivedWindow.sumWithin(1_000, now);
+  const redisSamples = redisDataPathTimes.sorted();
   const redisPercentile = (p: number) => redisSamples.length
     ? Number(redisSamples[Math.max(0, Math.ceil(redisSamples.length * p) - 1)].toFixed(2))
     : null;
   return {
     received,
     scored,
-    receivedLast60s: receivedTimes.length,
-    scoredLast60s: scoredTimes.length,
-    alertsLast60s: alertTimes.length,
+    receivedLast60s,
+    scoredLast60s,
+    alertsLast60s,
     redisDataPath: {
       p50: redisPercentile(0.5),
       p95: redisPercentile(0.95),

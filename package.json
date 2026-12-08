@@ -8,7 +8,9 @@
     "dev:backend": "npm -w backend run dev",
     "dev:frontend": "npm -w frontend run dev",
     "sim": "npm -w backend run sim",
-    "typecheck": "npm -w shared run typecheck && npm -w backend run typecheck && npm -w frontend run typecheck",
+    "typecheck": "npm -w shared run build && npm -w shared run typecheck && npm -w backend run typecheck && npm -w frontend run typecheck",
+    "lint": "npm -w frontend run lint",
+    "build": "npm -w shared run build && npm -w backend run build && npm -w frontend run build",
     "test": "npm -w shared test && npm -w backend test"
   }
 }

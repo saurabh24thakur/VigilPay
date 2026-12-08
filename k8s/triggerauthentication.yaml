@@ -1,0 +1,10 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: vigilpay-redis-auth
+spec:
+  secretTargetRef:
+    - parameter: address
+      name: vigilpay-secrets
+      key: REDIS_URL
+

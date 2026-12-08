@@ -38,6 +38,6 @@ export interface Alert {
   createdAt: number;
 }
 
-export const ALERT_THRESHOLD = 75;  // score >= 75 -> alert
+export const ALERT_THRESHOLD = 80;  // score >= 80 -> alert
 export const REVIEW_THRESHOLD = 40;
 export const MAX_SCORE = 100;

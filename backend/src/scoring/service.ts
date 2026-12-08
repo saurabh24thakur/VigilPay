@@ -18,7 +18,9 @@ export type ScoringResult = { dashboardEvent: DashboardEvent; riskScore: RiskSco
 type RecentSignal = { event: TransactionEvent; deviceId: string };
 
 const MAX_EVENTS = 1000;
-const recentEvents: DashboardEvent[] = [];
+const recentEvents = new Array<DashboardEvent | undefined>(MAX_EVENTS);
+let recentHead = 0;
+let recentCount = 0;
 const cardSignals = new Map<string, RecentSignal[]>();
 const devicesByCard = new Map<string, Set<string>>();
 
@@ -63,8 +65,9 @@ export function evaluateTransaction(event: TransactionEvent, context: RuleContex
 export function publishTransaction(result: ScoringResult, receivedAt: number) {
   const latencyMs = Math.max(0, performance.now() - receivedAt);
   result.dashboardEvent.latencyMs = latencyMs;
-  recentEvents.unshift(result.dashboardEvent);
-  if (recentEvents.length > MAX_EVENTS) recentEvents.length = MAX_EVENTS;
+  recentEvents[recentHead] = result.dashboardEvent;
+  recentHead = (recentHead + 1) % MAX_EVENTS;
+  if (recentCount < MAX_EVENTS) recentCount += 1;
   recordScored(result.riskScore);
   broadcast(result.dashboardEvent);
   recordBroadcast(result.riskScore.eventId, result.riskScore, latencyMs);
@@ -84,7 +87,14 @@ export function scoreTransaction(event: TransactionEvent, receivedAt = Date.now(
 }
 
 export function getRecentEvents(limit = 100) {
-  return recentEvents.slice(0, Math.min(Math.max(limit, 1), 250));
+  const count = Math.min(Math.min(Math.max(limit, 1), 250), recentCount);
+  const result: DashboardEvent[] = [];
+  for (let offset = 1; offset <= count; offset += 1) {
+    const index = (recentHead - offset + MAX_EVENTS) % MAX_EVENTS;
+    const item = recentEvents[index];
+    if (item) result.push(item);
+  }
+  return result;
 }
 
 export { getMetrics };

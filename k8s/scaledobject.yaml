@@ -1,0 +1,20 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vigilpay-worker
+spec:
+  scaleTargetRef:
+    name: vigilpay-worker
+  minReplicaCount: 3
+  maxReplicaCount: 10
+  cooldownPeriod: 60
+  triggers:
+    - type: redis-streams
+      metadata:
+        stream: vigilpay:events
+        consumerGroup: vigilpay-workers
+        lagCount: "1000" # target backlog: scale up when consumer-group lag exceeds this
+        activationLagCount: "0"
+      authenticationRef:
+        name: vigilpay-redis-auth
+

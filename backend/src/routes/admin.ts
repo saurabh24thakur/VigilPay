@@ -2,7 +2,7 @@ import { Router } from "express";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { pingPostgres } from "../db/postgres.js";
 import { getHealthState, getMetrics } from "../metrics/memory.js";
-import { getQueueHealth } from "../queue/consumer.js";
+import { DLQ_STREAM, getDlqEntries, getQueueHealth } from "../queue/consumer.js";
 import { getWsClientCount } from "../stream.js";
 import { MEMORY_MODE } from "../config.js";
 
@@ -30,7 +30,7 @@ adminRouter.get("/status", async (_req, res) => {
     counters: {
       received: queue.receivedLast60s,
       scored: queue.scoredLast60s,
-      alerts: MEMORY_MODE ? metrics.alerts : queue.alertsLast60s,
+      alerts: MEMORY_MODE ? metrics.alertsLast60s : queue.alertsLast60s,
       dropped: health.dropped,
       validationRejected: health.validationRejected,
       errors: metrics.errors + queue.workerErrors,
@@ -50,4 +50,18 @@ adminRouter.get("/status", async (_req, res) => {
     recentErrors,
   });
   eventLoopDelay.reset();
+});
+
+adminRouter.get("/dlq", async (req, res) => {
+  try {
+    const rawLimit = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const entries = await getDlqEntries(limit);
+    res.json({ stream: DLQ_STREAM, count: entries.length, entries });
+  } catch (error) {
+    res.status(503).json({
+      error: "could not inspect dead-letter queue",
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  }
 });

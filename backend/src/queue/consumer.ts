@@ -1,10 +1,12 @@
 import { createClient } from "redis";
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { hostname } from "node:os";
+import { pathToFileURL } from "node:url";
 import { ALERT_THRESHOLD } from "@vigilpay/shared";
 import type { TransactionEvent } from "@vigilpay/shared";
+import { parseTransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
-import { saveBatch, saveScore, saveEvent, saveAlert } from "../db/postgres.js";
+import { saveScore, saveEvent, saveAlert, saveBatch } from "../db/postgres.js";
 import { loadMemoryContext } from "../db/memory.js";
 import { createRedisContextLoader } from "../db/redis-context.js";
 import { getMetrics, recordConsumed, recordDropped, recordError, recordProduced, getHealthState, ensureReceived, setActiveWorkers, recordRedisDataPath } from "../metrics/memory.js";
@@ -14,7 +16,43 @@ import { evaluateTransaction, publishTransaction } from "../scoring/service.js";
 type RedisClient = ReturnType<typeof createClient>;
 let redis: RedisClient | undefined;
 export const STREAM = process.env.WORKER_STREAM || "vigilpay:events";
-const STREAM_BATCH_SIZE = 500;
+export const DLQ_STREAM = process.env.WORKER_DLQ_STREAM || `${STREAM}:dlq`;
+const RETRY_PREFIX = process.env.WORKER_RETRY_PREFIX || "retry";
+export const MAX_PROCESSING_ATTEMPTS = 3;
+const STREAM_BATCH_SIZE = Number(process.env.WORKER_BATCH_SIZE || 500);
+const CHUNK_YIELD_SIZE = 100;
+const loadedScripts = new WeakMap<RedisClient, Set<string>>();
+
+function yieldEventLoop() {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function sha1Of(script: string) {
+  return createHash("sha1").update(script).digest("hex");
+}
+
+async function evalCachedLua(client: RedisClient, script: string, keys: string[], args: string[]) {
+  const sha = sha1Of(script);
+  let known = loadedScripts.get(client);
+  if (!known) {
+    known = new Set<string>();
+    loadedScripts.set(client, known);
+  }
+  if (!known.has(sha)) {
+    await client.scriptLoad(script);
+    known.add(sha);
+  }
+  try {
+    return await client.evalSha(sha, { keys, arguments: args });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("NOSCRIPT")) {
+      await client.scriptLoad(script);
+      known.add(sha);
+      return client.evalSha(sha, { keys, arguments: args });
+    }
+    throw error;
+  }
+}
 export const GROUP = process.env.WORKER_GROUP || "vigilpay:workers";
 export function createConsumerName(host: string, pid: number) {
   return `${host}-worker-${pid}`;
@@ -75,7 +113,7 @@ const loadRedisContext = createRedisContextLoader(async (script, keys, args) => 
   try {
     if (hasUpstashRest) return await upstashCommand("EVAL", script, keys.length, ...keys, ...args);
     await connectRedis();
-    return await getRedisClient().eval(script, { keys, arguments: args });
+    return await evalCachedLua(getRedisClient(), script, keys, args);
   } finally {
     recordRedisDataPath(performance.now() - started);
   }
@@ -97,9 +135,21 @@ const loadRedisContext = createRedisContextLoader(async (script, keys, args) => 
   }
   await connectRedis();
   const client = getRedisClient();
-  // node-redis batches commands issued in the same event-loop tick while Redis
-  // executes the Lua scripts in stream order.
-  return Promise.all(commands.map(({ script, keys, args }) => client.eval(script, { keys, arguments: args })));
+  // Ensure the Lua script is loaded once per connection, then pipeline EVALSHA in one tick.
+  if (commands.length) {
+    const firstScript = commands[0].script;
+    const sha = sha1Of(firstScript);
+    let known = loadedScripts.get(client);
+    if (!known) {
+      known = new Set<string>();
+      loadedScripts.set(client, known);
+    }
+    if (!known.has(sha)) {
+      await client.scriptLoad(firstScript);
+      known.add(sha);
+    }
+  }
+  return Promise.all(commands.map(({ script, keys, args }) => evalCachedLua(client, script, keys, args)));
   } finally {
     recordRedisDataPath(performance.now() - started);
   }
@@ -305,15 +355,19 @@ async function markBatchConsumed(ids: string[]) {
   for (let index = 0; index < acknowledged; index += 1) recordConsumed();
 }
 
+export function buildScoreWindowArgs(batch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>, now = Date.now()) {
+  return [String(now), ...batch.flatMap(({ event, result }) => [event.id, result.riskScore.totalScore >= ALERT_THRESHOLD ? "1" : "0"])];
+}
+
 async function recordBatchScoreWindow(batch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>) {
   if (!batch.length) return;
-  const args = [String(Date.now()), ...batch.flatMap(({ event, result }) => [event.id, result.riskScore.totalScore >= ALERT_THRESHOLD ? "1" : "0"])];
+  const args = buildScoreWindowArgs(batch);
   if (hasUpstashRest) {
     await upstashCommand("EVAL", RECORD_SCORE_WINDOW_LUA, 2, WORKER_SCORED_WINDOW, WORKER_ALERTS_WINDOW, ...args);
     return;
   }
   await connectRedis();
-  await getRedisClient().eval(RECORD_SCORE_WINDOW_LUA, { keys: [WORKER_SCORED_WINDOW, WORKER_ALERTS_WINDOW], arguments: args });
+  await evalCachedLua(getRedisClient(), RECORD_SCORE_WINDOW_LUA, [WORKER_SCORED_WINDOW, WORKER_ALERTS_WINDOW], args);
 }
 
 async function upstashPipeline(commands: Array<Array<string | number>>) {
@@ -328,6 +382,149 @@ async function upstashPipeline(commands: Array<Array<string | number>>) {
   const failure = results.find((item) => item.error);
   if (failure?.error) throw new Error(`Upstash Redis pipeline command failed: ${failure.error}`);
   return results.map((item) => item.result);
+}
+
+function retryKey(eventId: string) {
+  return `${RETRY_PREFIX}:{${eventId}}`;
+}
+
+async function incrementRetry(eventId: string) {
+  const key = retryKey(eventId);
+  if (hasUpstashRest) {
+    const attempts = Number(await upstashCommand<number>("INCR", key));
+    if (attempts === 1) await upstashCommand("EXPIRE", key, 86_400);
+    return attempts;
+  }
+  await connectRedis();
+  const attempts = await getRedisClient().incr(key);
+  if (attempts === 1) await getRedisClient().expire(key, 86_400);
+  return attempts;
+}
+
+async function clearRetry(eventId: string) {
+  const key = retryKey(eventId);
+  if (hasUpstashRest) {
+    await upstashCommand("DEL", key);
+    return;
+  }
+  await connectRedis();
+  await getRedisClient().del(key);
+}
+
+async function clearRetryBatch(eventIds: string[]) {
+  if (!eventIds.length) return;
+  const keys = eventIds.map(retryKey);
+  if (hasUpstashRest) {
+    await upstashCommand("DEL", ...keys);
+    return;
+  }
+  await connectRedis();
+  await getRedisClient().del(keys);
+}
+
+export type DlqEntry = {
+  streamId: string;
+  eventId: string;
+  event: unknown;
+  reason: string;
+  error: string | null;
+  attempts: number;
+  failedAt: string | null;
+};
+
+const memoryDlq: DlqEntry[] = [];
+
+function parseJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseDlqFields(streamId: string, fields: Record<string, string>): DlqEntry {
+  return {
+    streamId,
+    eventId: fields.eventId ?? streamId,
+    event: typeof fields.event === "string" ? parseJsonSafe(fields.event) : null,
+    reason: fields.reason ?? "unknown",
+    error: fields.error ? fields.error : null,
+    attempts: Number(fields.attempts) || 0,
+    failedAt: fields.failedAt || null,
+  };
+}
+
+export async function sendToDlq(input: {
+  eventId: string;
+  eventPayload: unknown;
+  reason: "invalid" | "processing_failed";
+  error?: string;
+  attempts: number;
+}) {
+  const payload = {
+    eventId: input.eventId,
+    event: input.eventPayload,
+    reason: input.reason,
+    error: input.error ?? null,
+    attempts: input.attempts,
+    failedAt: new Date().toISOString(),
+  };
+  if (MEMORY_MODE && !REDIS_QUEUE_CONFIGURED) {
+    memoryDlq.unshift({
+      streamId: `${Date.now()}-${memoryDlq.length}`,
+      eventId: payload.eventId,
+      event: payload.event,
+      reason: payload.reason,
+      error: payload.error,
+      attempts: payload.attempts,
+      failedAt: payload.failedAt,
+    });
+    if (memoryDlq.length > 200) memoryDlq.length = 200;
+    return;
+  }
+  const fields: Array<string> = [
+    "eventId", payload.eventId,
+    "event", JSON.stringify(payload.event),
+    "reason", payload.reason,
+    "error", payload.error ?? "",
+    "attempts", String(payload.attempts),
+    "failedAt", payload.failedAt,
+  ];
+  if (hasUpstashRest) {
+    await upstashCommand("XADD", DLQ_STREAM, "*", ...fields);
+    return;
+  }
+  await connectRedis();
+  await getRedisClient().xAdd(DLQ_STREAM, "*", {
+    eventId: payload.eventId,
+    event: JSON.stringify(payload.event),
+    reason: payload.reason,
+    error: payload.error ?? "",
+    attempts: String(payload.attempts),
+    failedAt: payload.failedAt,
+  });
+}
+
+/** Read dead-lettered events from vigilpay:events:dlq (XRANGE - + COUNT N). */
+export async function getDlqEntries(limit = 50): Promise<DlqEntry[]> {
+  const count = Math.min(Math.max(Math.floor(limit) || 50, 1), 200);
+  if (MEMORY_MODE && !REDIS_QUEUE_CONFIGURED) {
+    return memoryDlq.slice(0, count);
+  }
+  if (hasUpstashRest) {
+    const raw = await upstashCommand<Array<[string, string[]]>>("XRANGE", DLQ_STREAM, "-", "+", "COUNT", String(count));
+    if (!Array.isArray(raw)) return [];
+    return raw.map(([streamId, fieldList]) => {
+      const fields: Record<string, string> = {};
+      for (let index = 0; index + 1 < fieldList.length; index += 2) {
+        fields[String(fieldList[index])] = String(fieldList[index + 1]);
+      }
+      return parseDlqFields(streamId, fields);
+    });
+  }
+  await connectRedis();
+  const entries = await getRedisClient().xRange(DLQ_STREAM, "-", "+", { COUNT: count });
+  return entries.map((entry) => parseDlqFields(entry.id, entry.message));
 }
 
 async function reportWorkerError(error: unknown) {
@@ -355,7 +552,12 @@ function isUpstashQuotaExceeded(error: unknown) {
 }
 
 function getRedisClient() {
-  redis ??= createClient({ url: process.env.REDIS_URL || "redis://localhost:6379" });
+  if (!redis) {
+    redis = createClient({ url: process.env.REDIS_URL || "redis://localhost:6379" });
+    redis.on("error", (error) => {
+      console.error("Worker Redis client error:", error);
+    });
+  }
   return redis;
 }
 
@@ -391,7 +593,7 @@ export async function enqueue(event: unknown) {
   }
 }
 
-type StreamEntry = { id: string; eventJson: string };
+export type StreamEntry = { id: string; eventJson: string };
 
 async function ensureStreamGroup() {
   try {
@@ -408,7 +610,10 @@ function parseUpstashEntries(response: unknown): StreamEntry[] {
   for (const stream of response as Array<[string, Array<[string, string[]]>]>) {
     for (const [id, fields] of stream[1]) {
       const eventIndex = fields.indexOf("event");
-      if (eventIndex >= 0 && fields[eventIndex + 1]) entries.push({ id, eventJson: fields[eventIndex + 1] });
+      const eventJson = eventIndex >= 0 && typeof fields[eventIndex + 1] === "string"
+        ? fields[eventIndex + 1]
+        : JSON.stringify({ rawFields: fields });
+      entries.push({ id, eventJson });
     }
   }
   return entries;
@@ -419,10 +624,13 @@ async function readStreamBatch(): Promise<StreamEntry[]> {
     const result = await upstashCommand<unknown>("XREADGROUP", "GROUP", GROUP, consumerName, "COUNT", String(STREAM_BATCH_SIZE), "STREAMS", STREAM, ">");
     return parseUpstashEntries(result);
   }
-  const result = await getRedisClient().xReadGroup(GROUP, consumerName, [{ key: STREAM, id: ">" }], { COUNT: STREAM_BATCH_SIZE, BLOCK: 200 });
-  return (result ?? []).flatMap((stream) => stream.messages.flatMap((message) => {
+  const result = await getRedisClient().xReadGroup(GROUP, consumerName, [{ key: STREAM, id: ">" }], { COUNT: STREAM_BATCH_SIZE, BLOCK: 100 });
+  return (result ?? []).flatMap((stream) => stream.messages.map((message) => {
     const eventJson = message.message.event;
-    return typeof eventJson === "string" ? [{ id: message.id, eventJson }] : [];
+    return {
+      id: message.id,
+      eventJson: typeof eventJson === "string" ? eventJson : JSON.stringify(message.message),
+    };
   }));
 }
 
@@ -434,24 +642,166 @@ async function claimAbandonedBatch(): Promise<StreamEntry[]> {
   return parseUpstashEntries([[STREAM, result[1] as Array<[string, string[]]>]]);
 }
 
-async function processStreamBatch(entries: StreamEntry[]) {
-  if (!entries.length) return;
-  const events = entries.map(({ eventJson }) => JSON.parse(eventJson) as TransactionEvent);
-  const contexts = await loadRedisContext.batch(events);
-  const batch = events.map((event, index) => ({
-    id: entries[index].id,
-    event,
-    result: evaluateTransaction(event, contexts[index]),
-    receivedAt: ensureReceived(event.id),
-  }));
-  const insertedIds = new Set(await saveBatch(batch.map((item) => item.event), batch.map((item) => item.result.riskScore)));
-  await recordBatchScoreWindow(batch);
-  // Acknowledge exactly this committed batch so failures remain pending for retry.
-  // Redis XACK requires the individual stream IDs; it does not ack a cumulative range.
-  await markBatchConsumed(batch.map((item) => item.id));
-  for (const item of batch) {
-    if (insertedIds.delete(item.event.id)) publishTransaction(item.result, item.receivedAt);
+export type StreamBatchDeps = {
+  loadContext: (event: TransactionEvent) => Promise<ReturnType<typeof loadMemoryContext>>;
+  loadContextBatch?: (events: TransactionEvent[]) => Promise<ReturnType<typeof loadMemoryContext>[]>;
+  persistEvent: (event: TransactionEvent) => Promise<void>;
+  persistScore: (score: ReturnType<typeof evaluateTransaction>["riskScore"]) => Promise<void>;
+  persistAlert: (score: ReturnType<typeof evaluateTransaction>["riskScore"]) => Promise<void>;
+  persistBatch?: (events: TransactionEvent[], scores: ReturnType<typeof evaluateTransaction>["riskScore"][]) => Promise<string[]>;
+  publish: typeof publishTransaction;
+  incrementAttempt: (eventId: string) => Promise<number>;
+  clearAttempt: (eventId: string) => Promise<void>;
+  clearAttemptBatch?: (eventIds: string[]) => Promise<void>;
+  dlq: typeof sendToDlq;
+  ack: (ids: string[]) => Promise<void>;
+  recordScoreWindow: (batch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>) => Promise<void>;
+  reportError: (error: unknown) => Promise<void>;
+};
+
+const defaultBatchDeps: StreamBatchDeps = {
+  loadContext: loadRedisContext,
+  loadContextBatch: loadRedisContext.batch,
+  persistEvent: saveEvent,
+  persistScore: saveScore,
+  persistAlert: saveAlert,
+  persistBatch: saveBatch,
+  publish: publishTransaction,
+  incrementAttempt: incrementRetry,
+  clearAttempt: clearRetry,
+  clearAttemptBatch: clearRetryBatch,
+  dlq: sendToDlq,
+  ack: markBatchConsumed,
+  recordScoreWindow: recordBatchScoreWindow,
+  reportError: reportWorkerError,
+};
+
+async function processSingleEntry(
+  item: { entry: StreamEntry; payload: unknown; event: TransactionEvent },
+  deps: StreamBatchDeps,
+  ackIds: string[],
+  scoredBatch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>,
+) {
+  const { entry, payload, event } = item;
+  try {
+    const context = await deps.loadContext(event);
+    const result = evaluateTransaction(event, context);
+    const receivedAt = ensureReceived(event.id);
+    await deps.persistEvent(event);
+    await deps.persistScore(result.riskScore);
+    if (result.riskScore.totalScore >= ALERT_THRESHOLD) await deps.persistAlert(result.riskScore);
+    deps.publish(result, receivedAt);
+    scoredBatch.push({ event, result });
+    await deps.clearAttempt(event.id);
+    ackIds.push(entry.id);
+  } catch (error) {
+    await deps.reportError(error);
+    const attempts = await deps.incrementAttempt(event.id);
+    if (attempts >= MAX_PROCESSING_ATTEMPTS) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[worker] event ${event.id} failed ${attempts} times -> ${DLQ_STREAM}: ${message}`);
+      await deps.dlq({
+        eventId: event.id,
+        eventPayload: payload,
+        reason: "processing_failed",
+        error: message,
+        attempts,
+      });
+      await deps.clearAttempt(event.id);
+      ackIds.push(entry.id);
+    }
   }
+}
+
+export async function processStreamBatch(
+  entries: StreamEntry[],
+  deps: StreamBatchDeps = defaultBatchDeps,
+  options: { clearRetries?: boolean } = {},
+) {
+  if (!entries.length) return;
+  const ackIds: string[] = [];
+  const scoredBatch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }> = [];
+  const validItems: Array<{ entry: StreamEntry; payload: unknown; event: TransactionEvent }> = [];
+
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    let payload: unknown;
+    try {
+      payload = JSON.parse(entry.eventJson);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[worker] poison event ${entry.id} (invalid JSON) -> ${DLQ_STREAM}: ${message}`);
+      await deps.dlq({
+        eventId: `unparseable:${entry.id}`,
+        eventPayload: entry.eventJson,
+        reason: "invalid",
+        error: message,
+        attempts: 0,
+      });
+      ackIds.push(entry.id);
+      recordDropped();
+      continue;
+    }
+
+    const parsed = parseTransactionEvent(payload);
+    if (!parsed.ok) {
+      const candidateId = payload && typeof payload === "object" && typeof (payload as { id?: unknown }).id === "string"
+        ? (payload as { id: string }).id
+        : `invalid:${entry.id}`;
+      const issuesJson = JSON.stringify(parsed.issues);
+      console.warn(`[worker] poison event ${candidateId} (schema invalid) -> ${DLQ_STREAM}: ${issuesJson}`);
+      await deps.dlq({
+        eventId: candidateId,
+        eventPayload: payload,
+        reason: "invalid",
+        error: issuesJson,
+        attempts: 0,
+      });
+      ackIds.push(entry.id);
+      recordDropped();
+      continue;
+    }
+
+    validItems.push({ entry, payload, event: parsed.value });
+  }
+
+  if (validItems.length) {
+    if (deps.loadContextBatch && deps.persistBatch) {
+      try {
+        const events = validItems.map((item) => item.event);
+        const contexts = await deps.loadContextBatch(events);
+        const results = events.map((event, index) => evaluateTransaction(event, contexts[index]));
+        await deps.persistBatch(events, results.map((result) => result.riskScore));
+        for (let index = 0; index < validItems.length; index += 1) {
+          const { entry, event } = validItems[index];
+          const result = results[index];
+          const receivedAt = ensureReceived(event.id);
+          deps.publish(result, receivedAt);
+          scoredBatch.push({ event, result });
+          ackIds.push(entry.id);
+        }
+        if (options.clearRetries && deps.clearAttemptBatch) {
+          await deps.clearAttemptBatch(events.map((event) => event.id));
+        }
+      } catch {
+        for (let index = 0; index < validItems.length; index += 1) {
+          if (index > 0 && index % CHUNK_YIELD_SIZE === 0) await yieldEventLoop();
+          await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+        }
+      }
+    } else {
+      for (let index = 0; index < validItems.length; index += 1) {
+        if (index > 0 && index % CHUNK_YIELD_SIZE === 0) await yieldEventLoop();
+        await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+      }
+    }
+  }
+
+  // XACK immediately alongside score-window recording so pending lag drains to zero.
+  await Promise.all([
+    ackIds.length ? deps.ack(ackIds) : Promise.resolve(),
+    scoredBatch.length ? deps.recordScoreWindow(scoredBatch) : Promise.resolve(),
+  ]);
 }
 
 /** Keep transient Redis/bootstrap failures from taking down the API process. */
@@ -508,16 +858,19 @@ export async function runConsumer() {
     for (;;) {
       try {
         let entries: StreamEntry[] = [];
+        let claimed = false;
         if (Date.now() - lastClaimAt >= 15_000) {
           lastClaimAt = Date.now();
           entries = await claimAbandonedBatch();
+          claimed = entries.length > 0;
         }
         if (!entries.length) entries = await readStreamBatch();
         if (!entries.length) {
           await new Promise((resolve) => setTimeout(resolve, 1_000));
           continue;
         }
-        await processStreamBatch(entries);
+        await processStreamBatch(entries, defaultBatchDeps, { clearRetries: claimed });
+        await yieldEventLoop();
       } catch (error) {
         if (isUpstashQuotaExceeded(error)) throw error;
         await reportWorkerError(error);
@@ -535,13 +888,16 @@ export async function runConsumer() {
   for (;;) {
     try {
       let entries: StreamEntry[] = [];
+      let claimed = false;
       if (Date.now() - lastClaimAt >= 15_000) {
         lastClaimAt = Date.now();
         entries = await claimAbandonedBatch();
+        claimed = entries.length > 0;
       }
       if (!entries.length) entries = await readStreamBatch();
       if (!entries.length) continue;
-      await processStreamBatch(entries);
+      await processStreamBatch(entries, defaultBatchDeps, { clearRetries: claimed });
+      await yieldEventLoop();
     } catch (error) {
       if (isUpstashQuotaExceeded(error)) throw error;
       await reportWorkerError(error);
@@ -549,4 +905,8 @@ export async function runConsumer() {
       await new Promise((resolve) => setTimeout(resolve, 5_000));
     }
   }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void runConsumerSupervisor();
 }

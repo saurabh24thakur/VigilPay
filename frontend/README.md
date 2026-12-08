@@ -29,6 +29,18 @@ To learn more about Next.js, take a look at the following resources:
 
 You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
 
+## Inspecting the Dead-Letter Queue (DLQ)
+
+Failed or schema-invalid events are routed by the backend worker to the Redis stream `vigilpay:events:dlq` (with `event`, `reason`, `error`, `attempts`, and `failedAt`). You can inspect the latest dead-lettered entries either via the backend admin endpoint or directly in Redis:
+
+```bash
+# Via HTTP admin endpoint (default limit: 50)
+curl http://localhost:8080/admin/dlq?limit=50
+
+# Directly via Redis CLI
+redis-cli XRANGE vigilpay:events:dlq - + COUNT 50
+```
+
 ## Deploy on Vercel
 
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.

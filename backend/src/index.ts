@@ -11,6 +11,7 @@ import { recordError, recordValidationRejected } from "./metrics/memory.js";
 import { adminRouter } from "./routes/admin.js";
 
 const app = express();
+app.set("trust proxy", 1);
 const allowedOrigins = new Set(["http://localhost:3000", "http://127.0.0.1:3000", process.env.CORS_ORIGIN].filter((value): value is string => Boolean(value)));
 app.use((req, res, next) => {
   const origin = req.headers.origin;

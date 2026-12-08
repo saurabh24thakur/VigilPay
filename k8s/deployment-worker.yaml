@@ -1,16 +1,35 @@
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: vigilpay-worker }
+metadata:
+  name: vigilpay-worker
 spec:
   replicas: 3
-  selector: { matchLabels: { app: vigilpay-worker } }
+  selector:
+    matchLabels:
+      app: vigilpay-worker
   template:
-    metadata: { labels: { app: vigilpay-worker } }
+    metadata:
+      labels:
+        app: vigilpay-worker
     spec:
       containers:
         - name: worker
           image: vigilpay/backend:latest
-          command: ["node", "dist/worker.js"]
+          command: ["node", "dist/queue/consumer.js"]
+          # Do NOT set HOSTNAME here: Kubernetes injects each pod's unique name into
+          # HOSTNAME, which consumer.ts uses to build unique Redis consumer names.
           env:
-            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: vigilpay-secrets, key: DATABASE_URL } } }
-            - { name: REDIS_URL, valueFrom: { secretKeyRef: { name: vigilpay-secrets, key: REDIS_URL } } }
+            - name: MEMORY_MODE
+              value: "false"
+            - name: WORKER_GROUP
+              value: "vigilpay-workers"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vigilpay-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vigilpay-secrets
+                  key: REDIS_URL

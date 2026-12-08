@@ -1,17 +1,55 @@
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: vigilpay-api }
+metadata:
+  name: vigilpay-api
 spec:
   replicas: 2
-  selector: { matchLabels: { app: vigilpay-api } }
+  selector:
+    matchLabels:
+      app: vigilpay-api
   template:
-    metadata: { labels: { app: vigilpay-api } }
+    metadata:
+      labels:
+        app: vigilpay-api
     spec:
       containers:
         - name: api
           image: vigilpay/backend:latest
-          ports: [{ containerPort: 8080 }]
+          ports:
+            - containerPort: 8080
           env:
-            - { name: PORT, value: "8080" }
-            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: vigilpay-secrets, key: DATABASE_URL } } }
-            - { name: REDIS_URL, valueFrom: { secretKeyRef: { name: vigilpay-secrets, key: REDIS_URL } } }
+            - name: PORT
+              value: "8080"
+            - name: MEMORY_MODE
+              value: "false"
+            - name: RUN_QUEUE_WORKER
+              value: "false"
+            - name: WORKER_GROUP
+              value: "vigilpay-workers"
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: vigilpay-secrets
+                  key: API_KEY
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vigilpay-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vigilpay-secrets
+                  key: REDIS_URL
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
