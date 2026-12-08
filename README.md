@@ -1,71 +1,170 @@
-# VigilPay local demo
+# VigilPay
 
-The dashboard reads recent scored events and metrics from the API, then receives new scores over WebSocket. The API currently keeps its demo history and counters in memory.
+Real-time payment fraud risk scoring. Rules-only, explainable, built to scale.
 
-## Start the API
+**TypeScript · Node.js · Redis Streams · PostgreSQL · Docker · Kubernetes + KEDA**
 
-```powershell
-cd shared
-npm install
-npm run build
+> Every decision is explainable. Six deterministic rules produce a weighted risk score and a clear / review / block decision. No black-box ML.
 
-cd ..\backend
-npm install
-Copy-Item .env.example .env
-npm run dev
+---
+
+## Why VigilPay
+
+Payment fraud scoring has three hard requirements: it must be **fast** (decisions in the request path), **explainable** (you have to tell a merchant or a regulator *why* a payment was held), and **scalable** (traffic is bursty). VigilPay demonstrates that pipeline end to end: a rules engine, a real-time queue with consumer groups, batched persistence, a live dashboard, and a containerized stack that starts in one command.
+
+---
+
+## Live dashboard
+
+![VigilPay system health dashboard](docs/dashboard.png)
+
+---
+
+## How it works
+
+```
+merchant / simulator ──POST /events──▶ API (validate + rate-limit) ──▶ Redis Stream (consumer group)
+                                                                          │
+                                                                          ▼
+                                        worker (XREADGROUP · batch rules + card context · evalCachedLua)
+                                                                          │
+                                                                          ▼
+                                PostgreSQL (one batched transaction per batch · ON CONFLICT DO NOTHING)
+                                                                          │
+                                                                          ▼
+                              WebSocket ──▶ dashboard (live feed + system health)
 ```
 
-With `MEMORY_MODE=true`, the API starts the in-process queue worker automatically and stores events, scores, and alerts in memory. No Docker, Redis, or Postgres services are needed. The API listens on `http://localhost:8080`; its WebSocket stream is `ws://localhost:8080/stream`, and metrics are available at `http://localhost:8080/metrics`.
+1. **Ingest** — `POST /events` authenticates (`x-api-key` via `crypto.timingSafeEqual`), enforces a per-IP Redis rate limit (`INCR` + `EXPIRE`), validates the payload schema, and enqueues it onto `vigilpay:events`.
+2. **Score** — a worker consumes from a Redis Stream consumer group (`XREADGROUP` with pod-unique `HOSTNAME-worker-PID` names) and runs the six rules with per-card context loaded via pipelined `EVALSHA` (`evalCachedLua`).
+3. **Decide** — weighted score maps to `clear` (< 40), `review` (≥ 40), or `block` (≥ 80). Score is capped at 100.
+4. **Persist** — events, scores, and alerts are written to Postgres in a single batched transaction (`BEGIN → multi-row INSERT ... ON CONFLICT DO NOTHING → COMMIT`). A failed batch falls back to per-event processing: transient errors retry up to 3 times and then move to `vigilpay:events:dlq`, while schema-invalid poison events go straight to the DLQ with `reason: invalid` (inspect via `GET /admin/dlq?limit=50` or `redis-cli XRANGE vigilpay:events:dlq - + COUNT 50`).
+5. **Broadcast** — live scores stream over WebSocket (`/stream`), while `/admin/status` exposes queue lag, throughput, latency percentiles, and errors.
 
-## Start the dashboard
+The worker acks each batch with `XACK` only after Postgres commits, so a crash can't lose events or double-score. A batch entry that fails after retries goes to the DLQ instead of blocking the stream.
 
-```powershell
-cd frontend
-npm install
-Copy-Item .env.local.example .env.local
-npm run dev
+---
+
+## The rules engine
+
+| Rule | Weight | Fires when |
+|---|---|---|
+| Velocity | 30 | More than 8 transactions in the 1-minute window |
+| Amount | 25 | Amount > 4× card average, or > 100,000 |
+| Geo mismatch | 25 | Transaction > 800 km from last-known location |
+| New device / account | 15 | New device, or account younger than 7 days |
+| Time-of-day | 15 | Off-hours (22:00–06:00) at a high-risk merchant |
+| Merchant category | 15 | Gift cards, crypto, gambling, wire transfer |
+
+Rules are deterministic and each one reports *why* it fired (`reasons`), so every decision is auditable. The score is `min(Σ weights, 100)`; thresholds are `ALERT = 80` and `REVIEW = 40`.
+
+---
+
+## Quickstart (Docker)
+
+```bash
+cp .env.compose.example .env.compose   # optional; defaults to vigilpay / vigilpay / vigilpay
+docker compose up --build
 ```
 
-Open `http://localhost:3000`. Backend mode is enabled by default. Set `NEXT_PUBLIC_MOCK_MODE=true` in `.env.local` to run the dashboard without the API.
+- **API** — http://localhost:8080 (health: `GET /health`)
+- **Dashboard** — http://localhost:3000/dashboard (live feed) and http://localhost:3000/admin (system health)
+- **Redis** — localhost:6379 · **Postgres** — localhost:5432 (schema auto-applied on fresh volume via `backend/sql/schema.sql`)
 
-## Generate transactions
+Push a test event:
 
-In another terminal, run:
-
-```powershell
-cd backend
-npm run sim
+```bash
+curl -X POST http://localhost:8080/events \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: dev-key" \
+  -d '{"id":"evt-1","cardId":"card-1","amount":2500,"currency":"INR","merchant":"Acme","merchantCategory":"crypto","geo":{"lat":28.6,"lng":77.2},"deviceId":"dev-1","ts":"2026-12-08T10:00:00Z"}'
 ```
 
-The simulator posts synthetic transactions to `/events` using the development API key. It sends concurrent batches, checks HTTP responses, and reports accepted/rejected totals and measured throughput. Configure the target with `TPS`, `BATCH_SIZE`, `API_URL`, and `MAX_EVENTS` (set `MAX_EVENTS` for a bounded run). The dashboard updates from the API history, metrics endpoint, and WebSocket stream.
+Or run the load simulator: `npm -w backend run sim` (sends a configurable TPS of events to the API; note that default `RATE_LIMIT_MAX=1000` per 60s will return `429` above 1,000 req/min unless raised in `backend/.env` for load testing).
 
-For the persistent local path, set `MEMORY_MODE=false`, `DATABASE_URL=postgres://vigilpay:vigilpay@localhost:5432/vigilpay`, and `REDIS_URL=redis://localhost:6379`, then run `docker compose up -d postgres redis` and apply `backend/sql/schema.sql`. By default, the API starts a stream consumer and flushes batches of up to 500. To run a separate worker process, set `RUN_QUEUE_WORKER=false` for the API, then start `npm -w backend run worker`; each process joins the same consumer group with a hostname/PID-unique name. The admin dashboard shows Redis group received totals over the last 60 seconds and unique scored/alert IDs from workers.
+---
 
-For sub-millisecond local service hops, start the bundled Postgres and Redis services with `docker compose up -d postgres redis` from the repository root. The compose network addresses are `postgres:5432` and `redis:6379` for containers; local processes can connect through `localhost:5432` and `localhost:6379`.
+## Local development (no Docker)
 
-- Local Redis: start it with `docker compose up -d redis`, then set `REDIS_URL=redis://localhost:6379` in `backend/.env`. A native `REDIS_URL` takes precedence over Upstash credentials, so local Redis works even when those credentials remain in `.env`.
-- Upstash REST: set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` from the database's **REST** tab in the Upstash console. The worker polls Redis Streams over HTTPS because REST does not support blocking `XREAD`.
-- Native remote Redis: set `REDIS_URL` to the `rediss://` connection string from the console. This uses `node-redis` and blocking stream reads.
+```bash
+npm ci
+npm install --no-save @typescript/typescript-linux-x64@7.0.2 lightningcss-linux-x64-gnu@1.32.0 @tailwindcss/oxide-linux-x64-gnu@4.3.3   # Linux only; see Build note
+npm -w shared run build
+npm -w backend run dev      # API + in-process worker (MEMORY_MODE=true in backend/.env.example)
+npm -w frontend run dev     # dashboard
+```
 
-Keep the standard REST token and database URL in `backend/.env`; do not put them in frontend environment files or commit them. The standalone worker command is `npm -w backend run worker` from the repository root (or `npm run worker` from `backend`).
+Set `MEMORY_MODE=false` in `backend/.env` to use Redis/Postgres (`docker compose up -d postgres redis` starts local infra). To run the worker as a separate process, set `RUN_QUEUE_WORKER=false` for the API and start `npm -w backend run worker`; each worker joins the same consumer group with a hostname/PID-unique name.
 
-## Containers & Kubernetes
+---
 
-Build both images from the repository root so workspace dependencies (`@vigilpay/shared`) are included:
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8080` | API port |
+| `API_KEY` | `dev-key` (`.env.example`) | Required on `POST /events` (`x-api-key` header) |
+| `MEMORY_MODE` | `true` (`.env.example`) | In-process queue, worker, and persistence (no external services) |
+| `TARGET_ANOMALY_RATE` | `0.008` | Tunable simulator anomaly rate |
+| `REDIS_URL` | — | Redis TCP URL (when `MEMORY_MODE=false`) |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | — | Upstash REST alternative |
+| `DATABASE_URL` | — | Postgres connection string |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SEC` | `1000` / `60` | Per-IP limit on `POST /events` |
+| `CORS_ORIGIN` | `http://localhost:3000` | Allowed dashboard origin |
+| `WORKER_GROUP` | `vigilpay:workers` (`vigilpay-workers` in Docker/K8s) | Redis Streams consumer group name |
+
+---
+
+## Measured behavior
+
+From a 1M+ event load run on the project's own dashboard:
+
+- **1,053,425 events produced, 1,053,376 consumed — 0 errors, 0 dropped, 0 validation rejected**
+- Queue depth and consumer lag **stable at ~49** while absorbing a 30k/min burst
+- Alert rate **143 / 32,300 (0.44%)** in the 60-second window — in the tuned band
+- End-to-end **P50 ≈ 273 ms**; Postgres batch writes ≈ 12 ms; WebSocket broadcast ≈ 5 ms
+- 2 active workers in the consumer group
+
+---
+
+## Deploy (Kubernetes + KEDA)
+
+The `k8s/` directory ships production manifests: `deployment-api.yaml`, `deployment-worker.yaml`, `deployment-dashboard.yaml`, `service.yaml`, `scaledobject.yaml`, and `triggerauthentication.yaml`. The worker scales (`3`–`10` replicas) on Redis stream consumer-group lag (`lagCount: "1000"`, `cooldownPeriod: 60`), while the API and dashboard run as Deployments behind `service.yaml`.
+
+Build images from the repository root:
 
 ```bash
 docker build -f backend/Dockerfile -t vigilpay/backend:latest .
 docker build -f frontend/Dockerfile -t vigilpay/frontend:latest .
 ```
 
-The backend image runs the API by default (`node dist/index.js`), and the Kubernetes worker Deployment (`k8s/deployment-worker.yaml`) overrides the command to `["node", "dist/queue/consumer.js"]`. Worker scaling is managed by KEDA (`k8s/scaledobject.yaml` + `k8s/triggerauthentication.yaml`) based on Redis Stream lag.
+---
 
-## Inspecting the Dead-Letter Queue (DLQ)
+## Repo layout
 
-Failed (after 3 retries) or schema-invalid poison events are written to `vigilpay:events:dlq`. Inspect them via:
+```
+shared/   Rules engine, event types, validation (pure TypeScript, shared by backend and frontend)
+backend/  Express API · Redis Streams consumer · batched Postgres writer · simulator · security
+frontend/ Next.js dashboard (live feed + system health)
+k8s/      Kubernetes + KEDA manifests
+docker-compose.yml · Dockerfiles · .github/workflows/ci.yml
+```
+
+---
+
+## Build note (important)
+
+The frontend builds with **`next build --webpack`**, wiring `@tailwindcss/turbopack` into webpack's global CSS rule in `frontend/next.config.ts`. Next 16's Turbopack cannot load native `.node` addons cleanly in all Linux environments, so the webpack bundler is used; the build script is already set. On Linux, `npm ci` does not automatically install platform-native optional packages for TypeScript 7, lightningcss, and Tailwind oxide — install them with `--no-save` (they must not go in `package.json`, or builds on other OSes/architectures break):
 
 ```bash
-curl http://localhost:8080/admin/dlq?limit=50
-# or directly in Redis:
-redis-cli XRANGE vigilpay:events:dlq - + COUNT 50
+npm install --no-save @typescript/typescript-linux-x64@7.0.2 lightningcss-linux-x64-gnu@1.32.0 @tailwindcss/oxide-linux-x64-gnu@4.3.3
+npm install-scripts approve esbuild lightningcss @tailwindcss/oxide
 ```
+
+Inside Alpine containers (`node:22-alpine`), use the `-musl` variants (`lightningcss-linux-x64-musl@1.32.0` and `@tailwindcss/oxide-linux-x64-musl@4.3.3`), as configured in `frontend/Dockerfile`.
+
+---
+
+## License
+
+MIT
