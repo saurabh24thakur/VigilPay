@@ -7,7 +7,9 @@ COPY shared/package.json ./shared/package.json
 COPY backend/package.json ./backend/package.json
 COPY frontend/package.json ./frontend/package.json
 
-RUN npm ci --workspace=shared --workspace=backend --include-workspace-root
+RUN npm ci --workspace=shared --workspace=backend --include-workspace-root \
+ && npm install --no-save @typescript/typescript-linux-x64@7.0.2 \
+ && (npm install-scripts approve esbuild lightningcss 2>/dev/null || true)
 
 COPY shared ./shared
 COPY backend ./backend

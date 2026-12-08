@@ -19,20 +19,20 @@ const timeAgo = (date: string) => {
 };
 const money = (amount: number, currency: string) => new Intl.NumberFormat("en-US", { style: "currency", currency, maximumFractionDigits: 2 }).format(amount);
 
-export function Sparkline({ values, color = "#818cf8" }: { values: number[]; color?: string }) {
+function Sparkline({ values, color = "#818cf8" }: { values: number[]; color?: string }) {
   const max = Math.max(...values, 1); const min = Math.min(...values);
   const points = values.map((value, index) => `${(index / (values.length - 1)) * 100},${30 - ((value - min) / Math.max(1, max - min)) * 24}`).join(" ");
   return <svg viewBox="0 0 100 34" preserveAspectRatio="none" className="h-9 w-24 overflow-visible" aria-hidden="true"><polyline points={points} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 }
 
-export function KpiCard({ title, value, suffix, values, icon: Icon, color }: { title: string; value: string; suffix?: string; values: number[]; icon: typeof Activity; color: string }) {
+function KpiCard({ title, value, suffix, values, icon: Icon, color }: { title: string; value: string; suffix?: string; values: number[]; icon: typeof Activity; color: string }) {
   return <Card className="min-w-0 flex-1"><CardContent className="p-4 sm:p-5">
     <div className="flex items-center justify-between"><span className="text-[11px] font-medium uppercase tracking-[.12em] text-zinc-500">{title}</span><span className="rounded-lg border border-zinc-800 bg-zinc-950 p-2 text-zinc-500"><Icon size={15} /></span></div>
     <div className="mt-4 flex items-end justify-between gap-3"><div><div className="font-mono text-[26px] font-semibold tracking-tight text-zinc-100 sm:text-3xl">{value}<span className="ml-1 text-sm font-medium text-zinc-500">{suffix}</span></div><div className="mt-1 flex items-center gap-1 text-[11px] text-emerald-600"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Live <span className="text-zinc-500">from API</span></div></div><Sparkline values={values} color={color} /></div>
   </CardContent></Card>;
 }
 
-export function AlertRow({ alert, selected, expanded, onSelect, onExpand }: { alert: Alert; selected: boolean; expanded: boolean; onSelect: () => void; onExpand: () => void }) {
+function AlertRow({ alert, selected, expanded, onSelect, onExpand }: { alert: Alert; selected: boolean; expanded: boolean; onSelect: () => void; onExpand: () => void }) {
   const tone = scoreTone(alert.score.totalScore);
   return <div className={`border-b border-zinc-800/80 transition-colors last:border-0 ${selected ? "bg-indigo-500/[.045]" : "hover:bg-zinc-800/35"}`}>
     <div role="button" tabIndex={0} onClick={onSelect} onKeyDown={(event) => { if (event.key === "Enter") onSelect(); }} className="flex cursor-pointer items-center gap-3 px-4 py-3.5 sm:gap-4 sm:px-5">
@@ -49,7 +49,7 @@ export function AlertRow({ alert, selected, expanded, onSelect, onExpand }: { al
   </div>;
 }
 
-export function DetailDrawer({ alert, onClose }: { alert: Alert | null; onClose: () => void }) {
+function DetailDrawer({ alert, onClose }: { alert: Alert | null; onClose: () => void }) {
   return <Dialog open={Boolean(alert)} onOpenChange={(open) => { if (!open) onClose(); }}><DialogContent>
     {alert && <>
       <div className="flex items-start justify-between"><div><p className="text-xs font-medium uppercase tracking-[.14em] text-zinc-500">Transaction detail</p><DialogTitle className="mt-2">{alert.transaction.merchant}</DialogTitle><p className="mt-1 font-mono text-xs text-zinc-500">{alert.id}</p></div><Button variant="ghost" aria-label="Close details" onClick={onClose}><X size={17} /></Button></div>
