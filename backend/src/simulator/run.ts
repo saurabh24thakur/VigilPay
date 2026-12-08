@@ -3,7 +3,7 @@ import { generateEvent, TARGET_ANOMALY_RATE } from "./generate.js";
 
 const configuredTps = Number(process.env.TPS || 1000);
 const TPS = Number.isFinite(configuredTps) && configuredTps > 0 ? configuredTps : 125;
-const URL = process.env.API_URL || "http://localhost:8080/events";
+const URL = process.env.API_URL || "http://127.0.0.1:8080/events";
 const API_KEY = process.env.API_KEY || "dev-key";
 const configuredBatchSize = Number(process.env.BATCH_SIZE);
 const BATCH_SIZE = Number.isFinite(configuredBatchSize) && configuredBatchSize > 0

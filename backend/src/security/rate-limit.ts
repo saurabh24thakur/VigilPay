@@ -16,7 +16,10 @@ function sanitizeIp(ip: string) {
 
 function getRedisClient() {
   if (!client) {
-    client = createClient({ url: process.env.REDIS_URL || "redis://localhost:6379" });
+    client = createClient({
+      url: process.env.REDIS_URL || "redis://localhost:6379",
+      socket: { connectTimeout: 3_000 },
+    });
     client.on("error", (error) => {
       console.error("Rate-limiter Redis client error:", error);
     });

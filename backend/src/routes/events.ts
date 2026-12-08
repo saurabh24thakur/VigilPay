@@ -1,21 +1,47 @@
 import { Router } from "express";
 import { parseTransactionEvent } from "@vigilpay/shared";
+import { getPersistedAlertCount, getRecentDashboardEvents } from "../db/postgres.js";
 import { MEMORY_MODE } from "../config.js";
 import { markReceived, recordError, recordValidationRejected } from "../metrics/memory.js";
-import { enqueue, REDIS_QUEUE_CONFIGURED } from "../queue/consumer.js";
+import { enqueue, getQueueHealth, REDIS_QUEUE_CONFIGURED } from "../queue/consumer.js";
 import { requireApiKey } from "../security/auth.js";
 import { checkIpRateLimit } from "../security/rate-limit.js";
 import { getMetrics, getRecentEvents, scoreTransaction } from "../scoring/service.js";
 
 export const eventsRouter = Router();
 
+async function resolveDashboardMetrics() {
+  const base = getMetrics();
+  if (MEMORY_MODE || process.env.RUN_QUEUE_WORKER !== "false") return base;
+  const [queue, persistedAlerts] = await Promise.all([
+    getQueueHealth().catch(() => null),
+    getPersistedAlertCount().catch(() => 0),
+  ]);
+  if (!queue) return base;
+  return {
+    ...base,
+    totalEvents: Math.max(base.totalEvents, queue.consumed),
+    anomaliesFlagged: Math.max(base.anomaliesFlagged, persistedAlerts),
+    eventsPerSec: base.eventsPerSec || Math.round(queue.receivedLast60s / 60),
+    p99Latency: base.p99Latency || queue.redis.latencyMs || 0,
+  };
+}
+
 /** GET /events returns the latest scored events for dashboard hydration. */
-eventsRouter.get("/", (req, res) => {
+eventsRouter.get("/", async (req, res) => {
   const limit = Number(req.query.limit ?? 100);
-  res.json({ events: getRecentEvents(Number.isFinite(limit) ? limit : 100), metrics: getMetrics() });
+  const safeLimit = Number.isFinite(limit) ? limit : 100;
+  let events = getRecentEvents(safeLimit);
+  if (!events.length && !MEMORY_MODE && process.env.RUN_QUEUE_WORKER === "false") {
+    events = await getRecentDashboardEvents(safeLimit).catch(() => []);
+  }
+  const metrics = await resolveDashboardMetrics();
+  res.json({ events, metrics });
 });
 
-eventsRouter.get("/metrics", (_req, res) => res.json(getMetrics()));
+eventsRouter.get("/metrics", async (_req, res) => {
+  res.json(await resolveDashboardMetrics());
+});
 
 /** POST /events authenticates, rate-limits, validates, and queues a transaction event. */
 eventsRouter.post("/", requireApiKey, async (req, res) => {

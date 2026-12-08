@@ -2,7 +2,7 @@ import { createClient } from "redis";
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { pathToFileURL } from "node:url";
-import { ALERT_THRESHOLD } from "@vigilpay/shared";
+import { ALERT_THRESHOLD, REVIEW_THRESHOLD } from "@vigilpay/shared";
 import type { TransactionEvent } from "@vigilpay/shared";
 import { parseTransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
@@ -11,12 +11,14 @@ import { loadMemoryContext } from "../db/memory.js";
 import { createRedisContextLoader } from "../db/redis-context.js";
 import { getMetrics, recordConsumed, recordDropped, recordError, recordProduced, getHealthState, ensureReceived, setActiveWorkers, recordRedisDataPath } from "../metrics/memory.js";
 import { consumeMemoryQueue, enqueueMemory } from "./memory.js";
-import { evaluateTransaction, publishTransaction } from "../scoring/service.js";
+import { evaluateTransaction, publishTransaction, type DashboardEvent } from "../scoring/service.js";
+import { hasWsServer } from "../stream.js";
 
 type RedisClient = ReturnType<typeof createClient>;
 let redis: RedisClient | undefined;
 export const STREAM = process.env.WORKER_STREAM || "vigilpay:events";
 export const DLQ_STREAM = process.env.WORKER_DLQ_STREAM || `${STREAM}:dlq`;
+export const BROADCAST_CHANNEL = process.env.WORKER_BROADCAST_CHANNEL || `${STREAM}:broadcast`;
 const RETRY_PREFIX = process.env.WORKER_RETRY_PREFIX || "retry";
 export const MAX_PROCESSING_ATTEMPTS = 3;
 const STREAM_BATCH_SIZE = Number(process.env.WORKER_BATCH_SIZE || 500);
@@ -681,7 +683,7 @@ async function processSingleEntry(
   deps: StreamBatchDeps,
   ackIds: string[],
   scoredBatch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }>,
-) {
+): Promise<DashboardEvent | undefined> {
   const { entry, payload, event } = item;
   try {
     const context = await deps.loadContext(event);
@@ -690,10 +692,11 @@ async function processSingleEntry(
     await deps.persistEvent(event);
     await deps.persistScore(result.riskScore);
     if (result.riskScore.totalScore >= ALERT_THRESHOLD) await deps.persistAlert(result.riskScore);
-    deps.publish(result, receivedAt);
+    const dashboardEvent = deps.publish(result, receivedAt);
     scoredBatch.push({ event, result });
     await deps.clearAttempt(event.id);
     ackIds.push(entry.id);
+    return dashboardEvent;
   } catch (error) {
     await deps.reportError(error);
     const attempts = await deps.incrementAttempt(event.id);
@@ -710,7 +713,61 @@ async function processSingleEntry(
       await deps.clearAttempt(event.id);
       ackIds.push(entry.id);
     }
+    return undefined;
   }
+}
+
+function selectBroadcastEvents(events: DashboardEvent[], maxClear = 10): DashboardEvent[] {
+  const selected: DashboardEvent[] = [];
+  let clearCount = 0;
+  for (const event of events) {
+    if (event.score.totalScore >= REVIEW_THRESHOLD) {
+      selected.push(event);
+    } else if (clearCount < maxClear) {
+      selected.push(event);
+      clearCount += 1;
+    }
+  }
+  return selected;
+}
+
+async function publishRedisBroadcastBatch(events: DashboardEvent[]) {
+  if (!events.length || MEMORY_MODE || hasUpstashRest || hasWsServer() || !process.env.REDIS_URL) return;
+  const selected = selectBroadcastEvents(events);
+  if (!selected.length) return;
+  try {
+    await connectRedis();
+    await getRedisClient().publish(BROADCAST_CHANNEL, JSON.stringify(selected));
+  } catch {
+    // Non-fatal: dashboard stream updates best-effort when Redis Pub/Sub is unavailable.
+  }
+}
+
+export async function subscribeBroadcast(onEvent: (event: DashboardEvent) => void): Promise<() => Promise<void>> {
+  if (MEMORY_MODE || hasUpstashRest || !process.env.REDIS_URL) return async () => undefined;
+  const subscriber = createClient({
+    url: process.env.REDIS_URL,
+    socket: { connectTimeout: 3_000 },
+  });
+  subscriber.on("error", (error) => {
+    console.error("Broadcast subscriber Redis error:", error);
+  });
+  await subscriber.connect();
+  await subscriber.subscribe(BROADCAST_CHANNEL, (raw) => {
+    try {
+      const parsed = JSON.parse(raw) as DashboardEvent | DashboardEvent[];
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item && typeof item === "object") onEvent(item);
+      }
+    } catch {
+      // Ignore malformed Pub/Sub messages.
+    }
+  });
+  return async () => {
+    await subscriber.unsubscribe(BROADCAST_CHANNEL).catch(() => undefined);
+    if (subscriber.isOpen) await subscriber.quit().catch(() => undefined);
+  };
 }
 
 export async function processStreamBatch(
@@ -721,6 +778,7 @@ export async function processStreamBatch(
   if (!entries.length) return;
   const ackIds: string[] = [];
   const scoredBatch: Array<{ event: TransactionEvent; result: ReturnType<typeof evaluateTransaction> }> = [];
+  const publishedEvents: DashboardEvent[] = [];
   const validItems: Array<{ entry: StreamEntry; payload: unknown; event: TransactionEvent }> = [];
 
   for (let index = 0; index < entries.length; index += 1) {
@@ -776,7 +834,7 @@ export async function processStreamBatch(
           const { entry, event } = validItems[index];
           const result = results[index];
           const receivedAt = ensureReceived(event.id);
-          deps.publish(result, receivedAt);
+          publishedEvents.push(deps.publish(result, receivedAt));
           scoredBatch.push({ event, result });
           ackIds.push(entry.id);
         }
@@ -786,13 +844,15 @@ export async function processStreamBatch(
       } catch {
         for (let index = 0; index < validItems.length; index += 1) {
           if (index > 0 && index % CHUNK_YIELD_SIZE === 0) await yieldEventLoop();
-          await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+          const published = await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+          if (published) publishedEvents.push(published);
         }
       }
     } else {
       for (let index = 0; index < validItems.length; index += 1) {
         if (index > 0 && index % CHUNK_YIELD_SIZE === 0) await yieldEventLoop();
-        await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+        const published = await processSingleEntry(validItems[index], deps, ackIds, scoredBatch);
+        if (published) publishedEvents.push(published);
       }
     }
   }
@@ -801,6 +861,7 @@ export async function processStreamBatch(
   await Promise.all([
     ackIds.length ? deps.ack(ackIds) : Promise.resolve(),
     scoredBatch.length ? deps.recordScoreWindow(scoredBatch) : Promise.resolve(),
+    publishRedisBroadcastBatch(publishedEvents),
   ]);
 }
 

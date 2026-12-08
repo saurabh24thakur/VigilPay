@@ -17,3 +17,7 @@ export function broadcast(payload: unknown) {
 export function getWsClientCount() {
   return streamServer?.clients.size ?? 0;
 }
+
+export function hasWsServer() {
+  return Boolean(streamServer);
+}

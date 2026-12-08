@@ -1,7 +1,8 @@
 import { Pool } from "pg";
-import { ALERT_THRESHOLD } from "@vigilpay/shared";
-import type { RiskScore, TransactionEvent } from "@vigilpay/shared";
+import { ALERT_THRESHOLD, RULES } from "@vigilpay/shared";
+import type { RiskScore, RuleId, TransactionEvent } from "@vigilpay/shared";
 import { MEMORY_MODE } from "../config.js";
+import type { DashboardEvent } from "../scoring/service.js";
 import { saveMemoryAlert, saveMemoryEvent, saveMemoryScore } from "./memory.js";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL || "postgres://vigilpay:vigilpay@localhost:5432/vigilpay" });
@@ -94,4 +95,78 @@ async function insertRows(client: import("pg").PoolClient, table: string, column
   });
   const result = await client.query<{ id: string }>(`INSERT INTO ${table} (${columns.join(",")}) VALUES ${tuples.join(",")} ON CONFLICT (${conflictKey}) DO NOTHING${returning ? ` RETURNING ${returning}` : ""}`, values);
   return returning ? result.rows.map((row) => row[returning as keyof typeof row] as string) : [];
+}
+
+/** Hydrate recent scored events from Postgres for split API/worker deployments. */
+export async function getRecentDashboardEvents(limit = 100): Promise<DashboardEvent[]> {
+  if (MEMORY_MODE) return [];
+  const boundedLimit = Math.min(Math.max(Math.floor(limit) || 100, 1), 250);
+  const { rows } = await pool.query<{
+    id: string;
+    ts: string;
+    card_id: string;
+    amount: string;
+    currency: string;
+    merchant: string;
+    merchant_category: string;
+    geo: { lat: number; lng: number };
+    device_id: string;
+    rule_scores: Partial<Record<RuleId, number>>;
+    total_score: number;
+    decision: "clear" | "review" | "block";
+    reasons: string[] | null;
+  }>(
+    `SELECT e.id, e.ts, e.card_id, e.amount, e.currency, e.merchant, e.merchant_category, e.geo, e.device_id,
+            s.rule_scores, s.total_score, s.decision, a.reasons
+     FROM transaction_event e
+     JOIN risk_score s ON s.event_id = e.id
+     LEFT JOIN alert a ON a.event_id = e.id
+     ORDER BY (s.total_score >= $2) DESC, e.ts DESC
+     LIMIT $1`,
+    [boundedLimit, ALERT_THRESHOLD],
+  );
+  return rows.map((row) => {
+    const tsNumber = Number(row.ts) || Date.now();
+    const mappedDecision = row.decision === "block" ? "decline" : row.decision === "clear" ? "approve" : "review";
+    const geoLat = Number(row.geo?.lat) || 0;
+    const geoLng = Number(row.geo?.lng) || 0;
+    const txEvent: TransactionEvent = {
+      id: row.id,
+      ts: tsNumber,
+      cardId: row.card_id,
+      amount: Number(row.amount) || 0,
+      currency: row.currency,
+      merchant: row.merchant,
+      merchantCategory: row.merchant_category,
+      geo: { lat: geoLat, lng: geoLng },
+      deviceId: row.device_id,
+    };
+    const ruleScores = row.rule_scores ?? {};
+    const computedReasons = RULES.filter((rule) => (ruleScores[rule.id] ?? 0) > 0).map((rule) => rule.describe(txEvent));
+    return {
+      id: row.id,
+      eventId: row.id,
+      score: { eventId: row.id, totalScore: Number(row.total_score) || 0, decision: mappedDecision },
+      reasons: Array.isArray(row.reasons) && row.reasons.length ? row.reasons : computedReasons,
+      createdAt: new Date(tsNumber).toISOString(),
+      transaction: {
+        ...txEvent,
+        ts: new Date(tsNumber).toISOString(),
+        geo: `${geoLat.toFixed(2)}, ${geoLng.toFixed(2)}`,
+      },
+      rules: RULES.map((rule) => ({
+        name: rule.name,
+        score: ruleScores[rule.id] ?? 0,
+        weight: rule.weight / 100,
+        detail: ruleScores[rule.id] ? rule.describe(txEvent) : "No signal detected for this transaction.",
+      })),
+      latencyMs: 0,
+    };
+  });
+}
+
+export async function getPersistedAlertCount(): Promise<number> {
+  if (MEMORY_MODE) return 0;
+  const { rows } = await pool.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM alert");
+  return Number(rows[0]?.count) || 0;
 }

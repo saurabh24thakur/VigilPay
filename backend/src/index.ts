@@ -3,12 +3,13 @@ import express from "express";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { eventsRouter } from "./routes/events.js";
-import { bindStream } from "./stream.js";
+import { bindStream, broadcast } from "./stream.js";
 import { MEMORY_MODE } from "./config.js";
 import { getMetrics } from "./metrics/memory.js";
-import { REDIS_QUEUE_CONFIGURED, runConsumerSupervisor } from "./queue/consumer.js";
+import { REDIS_QUEUE_CONFIGURED, runConsumerSupervisor, subscribeBroadcast } from "./queue/consumer.js";
 import { recordError, recordValidationRejected } from "./metrics/memory.js";
 import { adminRouter } from "./routes/admin.js";
+import { recordIncomingDashboardEvent } from "./scoring/service.js";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -53,6 +54,13 @@ bindStream(wss);
 
 if (process.env.RUN_QUEUE_WORKER !== "false" && (MEMORY_MODE || REDIS_QUEUE_CONFIGURED)) {
   void runConsumerSupervisor();
+} else if (!MEMORY_MODE && REDIS_QUEUE_CONFIGURED) {
+  void subscribeBroadcast((dashboardEvent) => {
+    recordIncomingDashboardEvent(dashboardEvent);
+    broadcast(dashboardEvent);
+  }).catch((error) => {
+    console.error("Could not subscribe to worker broadcast channel:", error);
+  });
 }
 
 const PORT = Number(process.env.PORT || 8080);

@@ -62,12 +62,16 @@ export function evaluateTransaction(event: TransactionEvent, context: RuleContex
   };
 }
 
+export function recordIncomingDashboardEvent(dashboardEvent: DashboardEvent) {
+  recentEvents[recentHead] = dashboardEvent;
+  recentHead = (recentHead + 1) % MAX_EVENTS;
+  if (recentCount < MAX_EVENTS) recentCount += 1;
+}
+
 export function publishTransaction(result: ScoringResult, receivedAt: number) {
   const latencyMs = Math.max(0, performance.now() - receivedAt);
   result.dashboardEvent.latencyMs = latencyMs;
-  recentEvents[recentHead] = result.dashboardEvent;
-  recentHead = (recentHead + 1) % MAX_EVENTS;
-  if (recentCount < MAX_EVENTS) recentCount += 1;
+  recordIncomingDashboardEvent(result.dashboardEvent);
   recordScored(result.riskScore);
   broadcast(result.dashboardEvent);
   recordBroadcast(result.riskScore.eventId, result.riskScore, latencyMs);
